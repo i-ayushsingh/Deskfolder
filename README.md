@@ -13,7 +13,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.77%2B-brown?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![React](https://img.shields.io/badge/React-18-cyan?style=flat-square&logo=react)](https://react.dev/)
 
-[Features](#-features) • [Quick Start](#-quick-start) • [App Addition Methods](#-4-ways-to-add-apps) • [Architecture](#-architecture--tech-stack) • [Building](#-building-from-source) • [Contributing](#-contributing)
+[Screenshots](#-screenshots) • [Features](#-features) • [Quick Start](#-quick-start) • [App Addition Methods](#-4-ways-to-add-apps) • [Architecture](#-architecture--tech-stack) • [Building](#-building-from-source) • [Contributing](#-contributing)
 
 </div>
 
@@ -22,6 +22,14 @@
 Windows desktop folders are clunky — double-clicking one rips open a full-screen File Explorer window that clutters your workspace and disrupts your focus.
 
 **DeskFolder** brings the fluid, mobile-style **"App Folder"** experience (inspired by iOS home screen groups and Android app drawers) natively to Windows: a sleek, floating acrylic popover that appears right below your desktop icon with **instant single-click app launching**.
+
+---
+
+## 📸 Screenshots
+
+| Desktop Popover | Group Editor | Dashboard |
+| :---: | :---: | :---: |
+| ![Desktop Popover](./docs/screenshots/desktop-popover.jpg) | ![Group Editor](./docs/screenshots/group-editor.png) | ![Dashboard](./docs/screenshots/dashboard.png) |
 
 ---
 
