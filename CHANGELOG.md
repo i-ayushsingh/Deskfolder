@@ -7,17 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.2.1] - 2026-12-30
+
+### 🔧 Fixed
+- **Desktop double-click jump & console flash eliminated (`hook.rs`, `main.rs`, `state.rs`, `Overlay.tsx`)**:
+  - Single-clicking a DeskFolder shortcut anchors the popover directly to the desktop icon's cached bounding-box center (and dragging a desktop icon `> 10 px` no longer pops open the folder).
+  - Double-clicking a DeskFolder desktop shortcut absorbs the second click (`WM_LBUTTONDOWN` + `WM_LBUTTONUP` within `GetDoubleClickTime()`) so Explorer never spawns a delayed secondary `deskfolder.exe --open-folder` process, never steals focus from the open popover, and never teleports the popover to a moved mouse cursor.
+  - Unconditionally enabled `#![windows_subsystem = "windows"]` so `.lnk` launches never flash a `conhost.exe` console window frame.
+  - Popover header bar drag now requires `≥ 4 px` pointer movement with the left button held (`e.detail === 1`), preventing accidental sticky Win32 `HTCAPTION` move loops on click/double-click, and added `core:window:allow-set-always-on-top` capability permission.
+- **Hook matches actual shortcut stem (`hook.rs`, `shortcut.rs`)**: Matches each group's actual shortcut filename stem (with hidden or visible `.lnk` extensions) instead of `folder.name`. Shortcut creation also checks the Public Desktop for same-named items and adds `(<id-prefix>)` suffix on collision; legacy ambiguous names are skipped instead of hijacking foreign icons.
+- **Hook restricted to real desktop (`hook.rs`)**: Verifies the window hierarchy (`Progman`/`WorkerW` → `SHELLDLL_DefView` → `SysListView32`), excluding File Explorer, Save dialogs, and `DirectUIHWND`/other-app `SysListView32` windows (compatible with Windows 10, Windows 11 21H2–23H2, and Windows 11 24H2+).
+- **Zero-COM hook callback & precomputed cache (`hook.rs`)**: `mouse_hook_proc` no longer calls `AccessibleObjectFromPoint`, acquires `AppState.config`, clones `FoldersConfig`, or spawns threads per click. A dedicated STA refresher thread populates cached icon bounding rects, and a plain non-COM worker thread handles opens/menus.
+- **Shift bypass for left-click too (`hook.rs`)**: Holding `Shift` now bypasses hook interception for both left-click and right-click.
+- **Open debounce (`state.rs`, `commands.rs`)**: Duplicate open/menu requests for the same folder within 450 ms are ignored to prevent double-opens from hook + shortcut launch; cleared on explicit overlay close.
+- **Icon cache retention (`lib.rs`, `icons.rs`)**: Startup no longer deletes the icon cache directory. Missing group `.ico` files are regenerated in the background (without recreating deleted shortcuts), and `prune_icon_cache` never deletes in-use `.ico` files.
+- **Narrowed config write locks (`state.rs`)**: Disk saves are serialized with a separate `save_mutex` after releasing `config.write()`; shortcut COM/icon work in `rename_folder`, `repair_shortcut`, `save_folder`, and `validate_all_apps` runs outside the config write lock.
+- **Cold-start `--open-folder` visibility (`tauri.conf.json`, `lib.rs`)**: `main` starts `visible: false` and is explicitly shown on normal launches, `--dashboard`, or recovery warnings — staying hidden on `--open-folder` and `--background` launches.
+- **Single reusable overlay window (`state.rs`, `lib.rs`, `Overlay.tsx`)**: Replaced per-folder pre-created WebView2 overlay windows with one reusable `"overlay"` window pre-created once on the main thread during setup (no hangs, first click opens immediately). Pinning keeps that overlay on top until dismissed or switched to another folder.
+- **Self-reference guard accuracy (`state.rs`, `shortcut.rs`, `AddAppDialog.tsx`, `Dashboard.tsx`, `Overlay.tsx`)**: Detects DeskFolder shortcuts by exact known shortcut path, target executable, and `--open-folder` arguments instead of folder display names, allowing a real `Chrome.lnk` inside a group named `"Chrome"`.
+- **Truly atomic file replacement (`config.rs`)**: Replaced delete-then-rename fallback with `MoveFileExW` (`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`) on Windows so the existing `folders.json` is never deleted on rename failure.
+- **Corrupt config preservation & user warning (`config.rs`, `state.rs`, `commands.rs`, `Dashboard.tsx`)**: When primary (or both primary and backup) config files cannot be read, timestamped `.corrupt.*` copies are preserved before anything can overwrite them, and the Dashboard displays a dismissible warning banner.
+- **Scoped `assetProtocol` (`tauri.conf.json`)**: Narrowed `assetProtocol.scope` from `["**"]` to `["$APPDATA/icons/**"]`.
+
+### ✨ Added
+- **Tray pause/resume toggle (`tray.rs`)**: Added **Pause desktop hook** check item and dynamic tooltip to the system tray menu, plus clean `shutdown_hook()` on tray quit.
+- **Opt-in Start with Windows (`system.rs`, `commands.rs`, `SettingsModal.tsx`, `lib.rs`)**: Default off. Registers/removes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\DeskFolder` launching with `--background`.
+- **Unit tests (`tests.rs`)**: Expanded backend suite to 28 tests covering name collisions (user & Public Desktop), hook stem matching, safe delete, icon cache retention, self-target guards, corrupt-file preservation, atomic replace failure handling, debounce, and `--background` parsing.
+
+---
+
 ## [0.2.0] - 2026-09-24
 
 ### 🔧 Fixed
-- **App-not-opening on install**: `main` window now starts `visible:true` (setup ordering hardened) so the OS shows the window even if background setup struggles; overlay stays hidden until invoked.
+- **App-not-opening on install**: Hardened setup ordering so the `main` window is explicitly shown on normal launches (in `0.2.0`, `main` also had `visible:true` in `tauri.conf.json`; see Unreleased for the `--open-folder` cold-start fix).
 - **Startup data-loss sweep**: hardened startup path against wiping user state on first/invalid load.
-- **Hook off-thread + pause + Shift-bypass**: low-level mouse hook no longer blocks the input thread, supports pause, and Shift-click bypasses interception.
-- **Shortcut containment + collision suffix**: desktop shortcuts are contained to DeskFolder-owned links; name collisions get a suffix instead of overwriting.
+- **Hook off-thread + pause + Shift-bypass**: initial hook worker deferral, pause flag, and Shift+Right-click bypass (see Unreleased for zero-COM cache, Shift+Left-click, and tray toggle).
+- **Shortcut containment + collision suffix**: desktop shortcuts are contained to DeskFolder-owned links; name collisions get a suffix instead of overwriting (see Unreleased for Public Desktop collision handling).
 - **ShellExecute allowlist**: external URLs open via allowlisted `ShellExecuteW` (no new `open` crate dependency).
 - **Import caps**: config import enforces size/count caps before applying.
 - **AppID unify**: single identifier `com.deskfolder.desktop` everywhere.
-- **Bounded icon cache**: icon cache is size-bounded (see backend notes).
+- **Bounded icon cache**: icon cache is size-bounded (see Unreleased for retention of in-use `.ico` files).
 
 ### 📦 Release & Docs
 - Single version truth: `0.2.0` in `package.json`, `tauri.conf.json`, `Cargo.toml`, and `src/lib/version.ts` (`APP_VERSION`); Settings shows the real version with a **Check for updates** link (false "Up to date" badge removed — no auto-updater in 0.2.0).

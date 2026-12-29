@@ -2,7 +2,7 @@
 // DeskFolder — Tauri API & Command Invocation Bridge
 // ============================================================
 
-import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AppEntry,
@@ -376,6 +376,45 @@ export async function getSystemAccent(): Promise<string> {
   } catch {
     return "#0078d4";
   }
+}
+
+export async function getAutostart(): Promise<boolean> {
+  if (!isTauri()) return false;
+  return invoke<boolean>("get_autostart");
+}
+
+export async function setAutostart(enabled: boolean): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("set_autostart", { enabled });
+}
+
+export async function getRecoveryWarning(): Promise<string | null> {
+  if (!isTauri()) return null;
+  return invoke<string | null>("get_recovery_warning");
+}
+
+export async function dismissRecoveryWarning(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("dismiss_recovery_warning");
+}
+
+/**
+ * Lightweight client-side self-reference check.
+ * Checks ONLY exact known DeskFolder shortcut paths and the `deskfolder.exe`
+ * filename — never folder display names, so a real `Chrome.lnk` can be added
+ * to a group named "Chrome". Rust performs the authoritative COM target/args check.
+ */
+export function isLikelySelfShortcut(
+  rawPath: string,
+  folders: Record<string, Folder>
+): boolean {
+  const cleaned = rawPath.trim().toLowerCase();
+  if (!cleaned) return false;
+  const base = cleaned.split(/[\/\\]/).pop() ?? cleaned;
+  if (base === "deskfolder.exe") return true;
+  return Object.values(folders).some(
+    (f) => f.shortcutPath && f.shortcutPath.trim().toLowerCase() === cleaned
+  );
 }
 
 // ----------------------------------------------------------------

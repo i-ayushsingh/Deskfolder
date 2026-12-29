@@ -1,6 +1,6 @@
 [package]
 name = "deskfolder"
-version = "0.2.0"
+version = "0.2.1"
 description = "Mobile-style app folders for the Windows desktop"
 authors = ["Ayush Singh <https://github.com/i-ayushsingh>"]
 homepage = "https://github.com/i-ayushsingh/Deskfolder"

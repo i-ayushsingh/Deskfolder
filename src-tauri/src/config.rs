@@ -35,36 +35,127 @@ pub fn backup_config_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("folders.json.bak"))
 }
 
-/// Load configuration with automatic recovery from backup and schema migration.
-pub fn load(app: &AppHandle) -> Result<FoldersConfig, String> {
-    let path = config_path(app)?;
-    let backup_path = backup_config_path(app)?;
+/// Preserve corrupt config/backup files by copying them to timestamped `.corrupt.*`
+/// paths (never overwriting existing archives). Returns paths of preserved copies.
+pub fn preserve_corrupt_files(path: &Path, backup_path: &Path) -> Vec<PathBuf> {
+    let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    let mut preserved = Vec::new();
+    for src in [path, backup_path] {
+        if !src.exists() {
+            continue;
+        }
+        let file_name = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("folders.json");
+        let parent = match src.parent() {
+            Some(p) => p,
+            None => continue,
+        };
+        let mut dest = parent.join(format!("{}.corrupt.{}", file_name, ts));
+        if dest.exists() {
+            let short_id: String = Uuid::new_v4().to_string().chars().take(8).collect();
+            dest = parent.join(format!("{}.corrupt.{}.{}", file_name, ts, short_id));
+        }
+        if fs::copy(src, &dest).is_ok() {
+            preserved.push(dest);
+        }
+    }
+    preserved
+}
 
+/// Core testable loader returning `(config, optional_user_warning)`.
+pub fn load_with_notice_in_paths(path: &Path, backup_path: &Path) -> (FoldersConfig, Option<String>) {
     if !path.exists() {
         if backup_path.exists() {
-            if let Ok(cfg) = load_and_migrate_file(&backup_path) {
-                let _ = save(app, &cfg);
-                return Ok(cfg);
+            match load_and_migrate_file(backup_path) {
+                Ok(cfg) => {
+                    let _ = save_atomic(path, backup_path, &cfg);
+                    return (
+                        cfg,
+                        Some(
+                            "Primary configuration file was missing; restored your groups from backup."
+                                .to_string(),
+                        ),
+                    );
+                }
+                Err(err) => {
+                    let preserved = preserve_corrupt_files(path, backup_path);
+                    let list = preserved
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    eprintln!("[DeskFolder] Backup corrupt ({}); preserved: {}", err, list);
+                    let msg = if list.is_empty() {
+                        "Your backup configuration file could not be read. DeskFolder started with an empty configuration.".to_string()
+                    } else {
+                        format!(
+                            "Your backup configuration file could not be read. A copy was preserved at: {}. DeskFolder started with an empty configuration.",
+                            list
+                        )
+                    };
+                    return (FoldersConfig::default(), Some(msg));
+                }
             }
         }
-        return Ok(FoldersConfig::default());
+        return (FoldersConfig::default(), None);
     }
 
-    match load_and_migrate_file(&path) {
-        Ok(cfg) => Ok(cfg),
+    match load_and_migrate_file(path) {
+        Ok(cfg) => (cfg, None),
         Err(err) => {
             eprintln!("[DeskFolder] Primary config corrupt: {}. Attempting backup recovery...", err);
             if backup_path.exists() {
-                if let Ok(backup_cfg) = load_and_migrate_file(&backup_path) {
+                if let Ok(backup_cfg) = load_and_migrate_file(backup_path) {
+                    // Preserve the corrupt primary before saving over it.
+                    let preserved = preserve_corrupt_files(path, Path::new(""));
+                    let _ = save_atomic(path, backup_path, &backup_cfg);
+                    let note = if let Some(p) = preserved.first() {
+                        format!(
+                            "Your config file was unreadable and restored from backup. The unreadable file was preserved at: {}",
+                            p.display()
+                        )
+                    } else {
+                        "Your config file was unreadable and restored from backup.".to_string()
+                    };
                     eprintln!("[DeskFolder] Successfully restored state from backup config.");
-                    let _ = save(app, &backup_cfg);
-                    return Ok(backup_cfg);
+                    return (backup_cfg, Some(note));
                 }
             }
-            eprintln!("[DeskFolder] Backup also failed. Returning clean default state without crashing.");
-            Ok(FoldersConfig::default())
+            // Both primary and backup are corrupt (or primary corrupt & backup missing):
+            // preserve copies BEFORE anything can overwrite them.
+            let preserved = preserve_corrupt_files(path, backup_path);
+            let list = preserved
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            eprintln!("[DeskFolder] Primary and backup config unreadable. Preserved: {}", list);
+            let msg = if list.is_empty() {
+                "Your configuration and backup files could not be read. DeskFolder started with an empty configuration.".to_string()
+            } else {
+                format!(
+                    "Your configuration and backup files could not be read. Copies were preserved before starting fresh: {}",
+                    list
+                )
+            };
+            (FoldersConfig::default(), Some(msg))
         }
     }
+}
+
+/// Load configuration with automatic recovery from backup, preserving corrupt
+/// files and returning an optional warning message for the UI.
+pub fn load_with_notice(app: &AppHandle) -> Result<(FoldersConfig, Option<String>), String> {
+    let path = config_path(app)?;
+    let backup_path = backup_config_path(app)?;
+    Ok(load_with_notice_in_paths(&path, &backup_path))
+}
+
+/// Load configuration with automatic recovery from backup and schema migration.
+pub fn load(app: &AppHandle) -> Result<FoldersConfig, String> {
+    Ok(load_with_notice(app)?.0)
 }
 
 /// Parse and migrate a configuration file from a specific path.
@@ -200,8 +291,9 @@ pub fn save_atomic(path: &Path, backup_path: &Path, cfg: &FoldersConfig) -> Resu
         file.sync_all().map_err(|e| format!("sync tmp file: {}", e))?;
     }
 
-    // Update backup file before replacing primary
-    if path.exists() {
+    // Update backup file before replacing primary — only if primary is valid JSON
+    // or if we don't want to clobber a good backup with a corrupt file.
+    if path.exists() && load_and_migrate_file(path).is_ok() {
         let _ = fs::copy(path, backup_path);
     }
 
@@ -214,24 +306,28 @@ pub fn save_atomic(path: &Path, backup_path: &Path, cfg: &FoldersConfig) -> Resu
     Ok(())
 }
 
-/// Replace destination file with source file safely across Windows and Unix.
-fn replace_file_safe(src: &Path, dest: &Path) -> std::io::Result<()> {
-    if dest.exists() {
-        #[cfg(windows)]
-        {
-            // On Windows, rename can fail if dest exists. Attempt rename, fallback to remove + rename.
-            if let Err(_) = fs::rename(src, dest) {
-                // If direct rename fails, try remove followed by rename
-                let _ = fs::remove_file(dest);
-                fs::rename(src, dest)?;
-            }
-            Ok(())
+/// Atomically replace `dest` with `src` without ever deleting `dest` on failure.
+pub(crate) fn replace_file_safe(src: &Path, dest: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+        let dest_w: Vec<u16> = dest.as_os_str().encode_wide().chain(Some(0)).collect();
+        unsafe {
+            MoveFileExW(
+                PCWSTR::from_raw(src_w.as_ptr()),
+                PCWSTR::from_raw(dest_w.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+            .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))
         }
-        #[cfg(not(windows))]
-        {
-            fs::rename(src, dest)
-        }
-    } else {
+    }
+    #[cfg(not(windows))]
+    {
         fs::rename(src, dest)
     }
 }

@@ -4,7 +4,7 @@
 //
 // Rust is the single source of truth for:
 //   - Folders, app entries, validation status, and shortcuts.
-//   - Overlay positioning and window lifecycle.
+//   - Single reusable overlay positioning and window lifecycle.
 //   - Synchronized broadcast events across all WebViews.
 
 use crate::config;
@@ -14,9 +14,31 @@ use crate::monitor;
 use crate::shortcut;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
 use uuid::Uuid;
+
+/// Single reusable overlay window label (replaces one WebView2 window per folder).
+pub const OVERLAY_LABEL: &str = "overlay";
+
+/// Window within which duplicate hook + shortcut launch events for the same
+/// folder/action are ignored.
+pub const OPEN_DEBOUNCE_WINDOW: Duration = Duration::from_millis(450);
+
+/// Longer window within which a delayed `--open-folder` subprocess launch is
+/// ignored after the hook has already opened the folder, preventing the open
+/// popover from teleporting to a new mouse position when the subprocess arrives.
+pub const CLI_OPEN_DEBOUNCE_WINDOW: Duration = Duration::from_millis(2500);
+
+/// Pure debounce helper (unit-testable).
+pub(crate) fn should_debounce_open(last: Option<Instant>, now: Instant, window: Duration) -> bool {
+    match last {
+        Some(prev) => now.saturating_duration_since(prev) < window,
+        None => false,
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppEntryPatch {
@@ -35,13 +57,23 @@ pub(crate) fn is_deskfolder_self_target(
     arguments: Option<&str>,
     managed_ids: &[String],
 ) -> bool {
-    let file_is_self = std::path::Path::new(path.trim())
+    let trimmed = path.trim();
+    let file_is_self = Path::new(trimmed)
         .file_name()
         .and_then(|s| s.to_str())
         .map(|n| n.eq_ignore_ascii_case("deskfolder.exe"))
         .unwrap_or(false);
     if file_is_self {
         return true;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if exe
+            .to_str()
+            .map(|s| s.eq_ignore_ascii_case(trimmed))
+            .unwrap_or(false)
+        {
+            return true;
+        }
     }
     if let Some(args) = arguments {
         if args.contains("--open-folder") {
@@ -54,10 +86,8 @@ pub(crate) fn is_deskfolder_self_target(
     false
 }
 
-/// A folder-open request waiting for its overlay window's WebView to boot
-/// and call `overlay_ready`. Keyed by overlay window label so rapid clicks
-/// on different folders never overwrite each other (old single-slot queue
-/// dropped the first request).
+/// A folder-open request waiting for the reusable overlay WebView to boot
+/// and call `overlay_ready`.
 #[derive(Debug, Clone)]
 pub(crate) struct PendingOpen {
     folder_id: String,
@@ -67,19 +97,85 @@ pub(crate) struct PendingOpen {
 
 pub struct AppState {
     pub config: Arc<RwLock<FoldersConfig>>,
+    /// Serializes disk saves so `config.write()` is never held across disk I/O.
+    save_mutex: Arc<Mutex<()>>,
     pub(crate) pending_opens: Arc<Mutex<HashMap<String, PendingOpen>>>,
     pub(crate) ready_windows: Arc<Mutex<HashSet<String>>>,
     pub installed_apps_cache: Arc<Mutex<Option<Vec<crate::system::InstalledAppEntry>>>>,
+    /// Tracks recent open/menu requests to debounce hook + shortcut double-fires.
+    last_open_events: Arc<Mutex<HashMap<(String, bool), Instant>>>,
+    /// Never cleared on `close_overlay`: tracks when each folder was last opened so a
+    /// slow `--open-folder` subprocess (600-1500ms) cannot teleport/reopen at a moved cursor.
+    last_folder_open_times: Arc<Mutex<HashMap<String, Instant>>>,
+    /// Currently displayed `(folder_id, is_menu)` while the overlay window is open.
+    active_overlay_view: Arc<Mutex<Option<(String, bool)>>>,
+    /// Optional recovery warning shown in the Dashboard if config/backup was corrupt.
+    recovery_warning: Arc<Mutex<Option<String>>>,
 }
 
 impl AppState {
     pub fn new(initial_config: FoldersConfig) -> Self {
         Self {
             config: Arc::new(RwLock::new(initial_config)),
+            save_mutex: Arc::new(Mutex::new(())),
             pending_opens: Arc::new(Mutex::new(HashMap::new())),
             ready_windows: Arc::new(Mutex::new(HashSet::new())),
             installed_apps_cache: Arc::new(Mutex::new(None)),
+            last_open_events: Arc::new(Mutex::new(HashMap::new())),
+            last_folder_open_times: Arc::new(Mutex::new(HashMap::new())),
+            active_overlay_view: Arc::new(Mutex::new(None)),
+            recovery_warning: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn set_recovery_warning(&self, warning: Option<String>) {
+        if let Ok(mut guard) = self.recovery_warning.lock() {
+            *guard = warning;
+        }
+    }
+
+    pub fn get_recovery_warning(&self) -> Option<String> {
+        self.recovery_warning
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    pub fn dismiss_recovery_warning(&self) {
+        self.set_recovery_warning(None);
+    }
+
+    /// Clear debounce timestamps when the overlay is explicitly closed so an
+    /// immediate deliberate reopen works without waiting.
+    pub fn clear_open_debounce(&self) {
+        if let Ok(mut map) = self.last_open_events.lock() {
+            map.clear();
+        }
+        if let Ok(mut active) = self.active_overlay_view.lock() {
+            *active = None;
+        }
+    }
+
+    fn check_and_record_open(&self, folder_id: &str, menu: bool) -> bool {
+        let now = Instant::now();
+        let mut map = self.last_open_events.lock().unwrap_or_else(|e| {
+            eprintln!("[DeskFolder] last_open_events lock poisoned, recovering");
+            e.into_inner()
+        });
+        // Keep map tiny.
+        map.retain(|_, t| now.saturating_duration_since(*t) < Duration::from_secs(5));
+        let key = (folder_id.to_string(), menu);
+        if should_debounce_open(map.get(&key).copied(), now, OPEN_DEBOUNCE_WINDOW) {
+            return false;
+        }
+        map.insert(key, now);
+        if !menu {
+            if let Ok(mut times) = self.last_folder_open_times.lock() {
+                times.retain(|_, t| now.saturating_duration_since(*t) < Duration::from_secs(10));
+                times.insert(folder_id.to_string(), now);
+            }
+        }
+        true
     }
 
     /// Retrieve cached installed apps or scan on demand.
@@ -109,25 +205,40 @@ impl AppState {
 
     /// Read current config snapshot.
     pub fn get_config(&self) -> FoldersConfig {
-        self.config.read().unwrap_or_else(|e| {
-            eprintln!("[DeskFolder] config lock poisoned, recovering");
-            e.into_inner()
-        }).clone()
+        self.config
+            .read()
+            .unwrap_or_else(|e| {
+                eprintln!("[DeskFolder] config lock poisoned, recovering");
+                e.into_inner()
+            })
+            .clone()
     }
 
-    /// Atomically mutate in-memory state, persist to disk, and broadcast to all windows.
+    /// Atomically mutate in-memory state under a SHORT write lock, release the
+    /// write lock before any disk I/O, serialize persistence via `save_mutex`,
+    /// update the hook lookup cache, and broadcast to all windows.
     pub fn mutate_config<F, R>(&self, app: &AppHandle, f: F) -> Result<R, String>
     where
         F: FnOnce(&mut FoldersConfig) -> Result<R, String>,
     {
-        let mut lock = self.config.write().unwrap_or_else(|e| {
-            eprintln!("[DeskFolder] config lock poisoned, recovering");
-            e.into_inner()
-        });
-        let result = f(&mut lock)?;
-        config::save(app, &lock)?;
-        let snapshot = lock.clone();
-        drop(lock);
+        let result = {
+            let mut lock = self.config.write().unwrap_or_else(|e| {
+                eprintln!("[DeskFolder] config lock poisoned, recovering");
+                e.into_inner()
+            });
+            f(&mut lock)?
+        };
+        // Persist latest state under save_mutex (never holding config.write() during disk I/O).
+        let snapshot = {
+            let _save_guard = self.save_mutex.lock().unwrap_or_else(|e| {
+                eprintln!("[DeskFolder] save_mutex poisoned, recovering");
+                e.into_inner()
+            });
+            let latest = self.get_config();
+            config::save(app, &latest)?;
+            latest
+        };
+        crate::hook::update_hook_cache(&snapshot);
         let _ = app.emit("state-updated", &snapshot);
         Ok(result)
     }
@@ -140,49 +251,83 @@ impl AppState {
         })
     }
 
-    /// Validate all applications against the filesystem and update missing flags.
-    /// Only persists and broadcasts if changes are detected.
+    /// Validate all applications and shortcuts OUTSIDE any config lock, then
+    /// briefly acquire the write lock only to apply changed status flags.
     pub fn validate_all_apps(&self, app: &AppHandle) -> Result<(), String> {
+        let snapshot = self.get_config();
+        let mut shortcut_updates: Vec<(String, Option<String>, String)> = Vec::new();
+        let mut app_updates: Vec<(String, String, String, bool)> = Vec::new();
+
+        for (fid, folder) in &snapshot.folders {
+            let sc_exists = shortcut::exists(app, folder);
+            let status = if sc_exists { "ok" } else { "missing" };
+            if folder.shortcut_status.as_deref() != Some(status) {
+                shortcut_updates.push((fid.clone(), folder.shortcut_path.clone(), status.to_string()));
+            }
+            for app_entry in &folder.apps {
+                let exists = launcher::validate_target(&app_entry.path);
+                let missing = !exists;
+                if app_entry.missing != missing {
+                    app_updates.push((fid.clone(), app_entry.id.clone(), app_entry.path.clone(), missing));
+                }
+            }
+        }
+
+        if shortcut_updates.is_empty() && app_updates.is_empty() {
+            return Ok(());
+        }
+
         let mut changed = false;
-        let mut snapshot_to_emit = None;
+        let mut shortcut_changed = false;
         {
             let mut lock = self.config.write().unwrap_or_else(|e| {
                 eprintln!("[DeskFolder] config lock poisoned, recovering");
                 e.into_inner()
             });
-            for folder in lock.folders.values_mut() {
-                // Check shortcut status
-                let sc_exists = shortcut::exists(app, folder);
-                let status = if sc_exists { "ok" } else { "missing" };
-                if folder.shortcut_status.as_deref() != Some(status) {
-                    folder.shortcut_status = Some(status.to_string());
-                    changed = true;
-                }
-
-                for app_entry in folder.apps.iter_mut() {
-                    let exists = launcher::validate_target(&app_entry.path);
-                    let missing = !exists;
-                    if app_entry.missing != missing {
-                        app_entry.missing = missing;
+            for (fid, checked_sc_path, status) in shortcut_updates {
+                if let Some(folder) = lock.folders.get_mut(&fid) {
+                    // Only apply if shortcut_path wasn't concurrently updated.
+                    if folder.shortcut_path == checked_sc_path
+                        && folder.shortcut_status.as_deref() != Some(status.as_str())
+                    {
+                        folder.shortcut_status = Some(status);
                         changed = true;
+                        shortcut_changed = true;
                     }
                 }
             }
-
-            if changed {
-                config::save(app, &lock)?;
-                snapshot_to_emit = Some(lock.clone());
+            for (fid, aid, checked_path, missing) in app_updates {
+                if let Some(folder) = lock.folders.get_mut(&fid) {
+                    if let Some(entry) = folder.apps.iter_mut().find(|a| a.id == aid) {
+                        if entry.path == checked_path && entry.missing != missing {
+                            entry.missing = missing;
+                            changed = true;
+                        }
+                    }
+                }
             }
         }
 
-        if let Some(snapshot) = snapshot_to_emit {
-            let _ = app.emit("state-updated", &snapshot);
+        if changed {
+            let latest = {
+                let _save_guard = self.save_mutex.lock().unwrap_or_else(|e| {
+                    eprintln!("[DeskFolder] save_mutex poisoned, recovering");
+                    e.into_inner()
+                });
+                let latest = self.get_config();
+                config::save(app, &latest)?;
+                latest
+            };
+            if shortcut_changed {
+                crate::hook::update_hook_cache(&latest);
+            }
+            let _ = app.emit("state-updated", &latest);
         }
 
         Ok(())
     }
 
-    /// Create a new folder, persist first, then create its desktop shortcut.
+    /// Create a new folder, persist first, then create its desktop shortcut outside locks.
     pub fn create_folder(&self, app: &AppHandle, name: String) -> Result<Folder, String> {
         let id = Uuid::new_v4().to_string();
         let folder_name = if name.trim().is_empty() {
@@ -209,10 +354,9 @@ impl AppState {
             sort_by: None,
         };
 
-        // Persist to disk first (Fix B3)
+        // Persist to disk first (outside lock)
         self.mutate_config(app, |cfg| {
             cfg.folders.insert(id.clone(), folder.clone());
-            // Also append to folder_order if present
             if let Some(order) = &mut cfg.folder_order {
                 if !order.contains(&id) {
                     order.push(id.clone());
@@ -221,7 +365,7 @@ impl AppState {
             Ok(())
         })?;
 
-        // Then create shortcut on desktop
+        // Then create shortcut on desktop (outside any lock)
         if let Ok(sc_path) = shortcut::create_or_update(app, &folder) {
             let sc_str = sc_path.to_string_lossy().to_string();
             folder.shortcut_path = Some(sc_str);
@@ -241,7 +385,7 @@ impl AppState {
     /// Save or update an entire folder (including apps, customization, name, icons).
     pub fn save_folder(&self, app: &AppHandle, folder: Folder) -> Result<Folder, String> {
         let id = folder.id.clone();
-        // Self-target guard: reject DeskFolder exe / managed --open-folder entries.
+        // Self-target guard OUTSIDE any lock (inspects target/arguments, never folder name).
         {
             let cfg = self.get_config();
             let mut ids: Vec<String> = cfg.folders.keys().cloned().collect();
@@ -249,7 +393,9 @@ impl AppState {
                 ids.push(id.clone());
             }
             for a in &folder.apps {
-                if is_deskfolder_self_target(&a.path, a.arguments.as_deref(), &ids) {
+                if is_deskfolder_self_target(&a.path, a.arguments.as_deref(), &ids)
+                    || shortcut::is_deskfolder_shortcut_file(Path::new(a.path.trim()))
+                {
                     return Err("DeskFolder groups cannot be added inside another group".to_string());
                 }
             }
@@ -258,6 +404,7 @@ impl AppState {
             cfg.folders.insert(id.clone(), folder.clone());
             Ok(folder.clone())
         })?;
+        // Shortcut COM + icon generation happen OUTSIDE any config lock.
         if let Ok(sc_path) = shortcut::create_or_update(app, &folder) {
             let path_str = sc_path.to_string_lossy().to_string();
             let _ = self.mutate_config(app, |cfg| {
@@ -272,9 +419,9 @@ impl AppState {
         Ok(updated)
     }
 
-    /// Rename an existing folder and update its desktop shortcut metadata.
+    /// Rename an existing folder; performs shortcut COM & disk work OUTSIDE the config lock.
     pub fn rename_folder(&self, app: &AppHandle, id: String, name: String) -> Result<Folder, String> {
-        self.mutate_config(app, |cfg| {
+        let renamed_snapshot = self.mutate_config(app, |cfg| {
             let folder = cfg
                 .folders
                 .get_mut(&id)
@@ -287,35 +434,55 @@ impl AppState {
             };
 
             folder.name = new_name;
-            if let Ok(sc_path) = shortcut::create_or_update(app, folder) {
-                folder.shortcut_path = Some(sc_path.to_string_lossy().to_string());
-                folder.shortcut_status = Some("ok".to_string());
-            }
-
             Ok(folder.clone())
-        })
+        })?;
+
+        // Shortcut COM + icon + shell notify happen OUTSIDE any lock.
+        if let Ok(sc_path) = shortcut::create_or_update(app, &renamed_snapshot) {
+            let path_str = sc_path.to_string_lossy().to_string();
+            let _ = self.mutate_config(app, |cfg| {
+                if let Some(f) = cfg.folders.get_mut(&id) {
+                    f.shortcut_path = Some(path_str);
+                    f.shortcut_status = Some("ok".to_string());
+                }
+                Ok(())
+            });
+        }
+
+        let updated = self
+            .get_config()
+            .folders
+            .get(&id)
+            .cloned()
+            .unwrap_or(renamed_snapshot);
+        Ok(updated)
     }
 
-    /// Delete a folder, remove its desktop shortcut, close its overlay
-    /// window (if open), and persist.
+    /// Delete a folder, remove its desktop shortcut, hide the overlay if showing
+    /// this folder, and persist.
     pub fn delete_folder(&self, app: &AppHandle, id: String) -> Result<(), String> {
         if let Some(folder) = self.get_config().folders.get(&id) {
             let _ = shortcut::remove(app, folder);
         } else {
             let _ = shortcut::remove_by_id(app, &id);
         }
-        let label = Self::overlay_window_label(&id);
-        if let Some(w) = app.get_webview_window(&label) {
-            let _ = w.close();
+        // Clear pending open if it was targeting this deleted folder.
+        if let Ok(mut pending) = self.pending_opens.lock() {
+            pending.retain(|_, p| p.folder_id != id);
         }
-        self.forget_overlay_window(&label);
         self.mutate_config(app, |cfg| {
             cfg.folders.remove(&id);
+            if let Some(order) = &mut cfg.folder_order {
+                order.retain(|fid| fid != &id);
+            }
             Ok(())
         })
     }
 
     /// Add an application entry into a folder.
+    /// Self-reference guard detects DeskFolder shortcuts by exact path, target exe,
+    /// and `--open-folder` arguments — NEVER by matching folder display name
+    /// (so a real `Chrome.lnk` can be added to a group named `"Chrome"`).
     pub fn add_app(
         &self,
         app: &AppHandle,
@@ -327,48 +494,49 @@ impl AppState {
         icon: String,
     ) -> Result<AppEntry, String> {
         let path_clean = path.trim();
-        let path_lower = path_clean.to_lowercase();
 
-        // Disallow adding DeskFolder folder shortcuts or DeskFolder executable inside folders
-        let is_deskfolder_shortcut = {
+        // Check self-reference OUTSIDE any write lock (COM read for .lnk target/args).
+        let (is_exact_known_shortcut, ids) = {
             let cfg = self.get_config();
-            cfg.folders.values().any(|f| {
-                if let Some(sc) = &f.shortcut_path {
-                    if sc.eq_ignore_ascii_case(path_clean) {
-                        return true;
-                    }
-                }
-                let clean_name = shortcut::sanitize_name(&f.name).to_lowercase();
-                let fname_lower = f.name.to_lowercase();
-                path_lower.ends_with(&format!("\\{}.lnk", fname_lower))
-                    || path_lower.ends_with(&format!("\\{}.lnk", clean_name))
-                    || path_lower.ends_with(&format!("/{}.lnk", fname_lower))
-                    || path_lower.ends_with(&format!("/{}.lnk", clean_name))
-            })
-        };
-        let is_deskfolder_exe = {
-            let ids: Vec<String> = self.get_config().folders.keys().cloned().collect();
-            is_deskfolder_self_target(path_clean, arguments.as_deref(), &ids)
+            let exact_match = cfg.folders.values().any(|f| {
+                f.shortcut_path
+                    .as_deref()
+                    .map(|sc| sc.eq_ignore_ascii_case(path_clean))
+                    .unwrap_or(false)
+            });
+            let ids: Vec<String> = cfg.folders.keys().cloned().collect();
+            (exact_match, ids)
         };
 
-        if is_deskfolder_shortcut || is_deskfolder_exe {
+        let is_deskfolder_lnk = shortcut::is_deskfolder_shortcut_file(Path::new(path_clean));
+        let is_deskfolder_exe = is_deskfolder_self_target(path_clean, arguments.as_deref(), &ids);
+
+        if is_exact_known_shortcut || is_deskfolder_lnk || is_deskfolder_exe {
             return Err("DeskFolder groups cannot be added inside another group".to_string());
         }
 
+        let exists = launcher::validate_target(path_clean);
         self.mutate_config(app, |cfg| {
             let folder = cfg
                 .folders
                 .get_mut(&folder_id)
                 .ok_or_else(|| format!("Folder '{}' not found", folder_id))?;
 
-            let exists = launcher::validate_target(path_clean);
             let entry = AppEntry {
                 id: Uuid::new_v4().to_string(),
-                name: if name.trim().is_empty() { "App".to_string() } else { name.trim().to_string() },
+                name: if name.trim().is_empty() {
+                    "App".to_string()
+                } else {
+                    name.trim().to_string()
+                },
                 path: path_clean.to_string(),
                 arguments: arguments.filter(|s| !s.trim().is_empty()),
                 working_dir: working_dir.filter(|s| !s.trim().is_empty()),
-                icon: if icon.trim().is_empty() { "icon:app".to_string() } else { icon },
+                icon: if icon.trim().is_empty() {
+                    "icon:app".to_string()
+                } else {
+                    icon
+                },
                 missing: !exists,
                 last_launched: None,
             };
@@ -386,8 +554,20 @@ impl AppState {
         app_id: String,
         patch: AppEntryPatch,
     ) -> Result<AppEntry, String> {
+        // Pre-validate patched path OUTSIDE any config lock (COM / filesystem check).
+        let patched_path_exists = patch
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(launcher::validate_target);
+        if let Some(p) = patch.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if shortcut::is_deskfolder_shortcut_file(Path::new(p)) {
+                return Err("DeskFolder groups cannot be added inside another group".to_string());
+            }
+        }
+
         self.mutate_config(app, |cfg| {
-            // Snapshot managed ids before the mutable borrow below.
             let ids: Vec<String> = cfg.folders.keys().cloned().collect();
             let folder = cfg
                 .folders
@@ -400,35 +580,46 @@ impl AppState {
                 .find(|a| a.id == app_id)
                 .ok_or_else(|| format!("App '{}' not found in folder '{}'", app_id, folder_id))?;
 
+            let mut candidate = entry.clone();
             if let Some(n) = patch.name {
                 if !n.trim().is_empty() {
-                    entry.name = n.trim().to_string();
+                    candidate.name = n.trim().to_string();
                 }
             }
             if let Some(p) = patch.path {
                 if !p.trim().is_empty() {
-                    entry.path = p.trim().to_string();
-                    entry.missing = !launcher::validate_target(&entry.path);
+                    candidate.path = p.trim().to_string();
+                    if let Some(ex) = patched_path_exists {
+                        candidate.missing = !ex;
+                    }
                 }
             }
             if let Some(args) = patch.arguments {
-                entry.arguments = if args.trim().is_empty() { None } else { Some(args.trim().to_string()) };
+                candidate.arguments = if args.trim().is_empty() {
+                    None
+                } else {
+                    Some(args.trim().to_string())
+                };
             }
             if let Some(dir) = patch.working_dir {
-                entry.working_dir = if dir.trim().is_empty() { None } else { Some(dir.trim().to_string()) };
+                candidate.working_dir = if dir.trim().is_empty() {
+                    None
+                } else {
+                    Some(dir.trim().to_string())
+                };
             }
             if let Some(ic) = patch.icon {
                 if !ic.trim().is_empty() {
-                    entry.icon = ic;
+                    candidate.icon = ic;
                 }
             }
 
-            // Self-target guard: patched entry must not point at DeskFolder itself.
-            if is_deskfolder_self_target(&entry.path, entry.arguments.as_deref(), &ids) {
+            if is_deskfolder_self_target(&candidate.path, candidate.arguments.as_deref(), &ids) {
                 return Err("DeskFolder groups cannot be added inside another group".to_string());
             }
 
-            Ok(entry.clone())
+            *entry = candidate.clone();
+            Ok(candidate)
         })
     }
 
@@ -464,7 +655,6 @@ impl AppState {
                     reordered.push(app_entry);
                 }
             }
-            // Append any apps not in ordered_ids to prevent data loss
             for a in &folder.apps {
                 if !reordered.iter().any(|r| &r.id == &a.id) {
                     reordered.push(a.clone());
@@ -488,13 +678,8 @@ impl AppState {
         })
     }
 
-    /// Record app launch timestamp (MRU sorting)
-    pub fn record_app_launch(
-        &self,
-        app: &AppHandle,
-        folder_id: &str,
-        app_id: &str,
-    ) {
+    /// Record app launch timestamp (MRU sorting).
+    pub fn record_app_launch(&self, app: &AppHandle, folder_id: &str, app_id: &str) {
         use std::time::{SystemTime, UNIX_EPOCH};
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -512,39 +697,35 @@ impl AppState {
     }
 
     /// Recreate or repair the desktop shortcut for a folder.
+    /// Runs COM / disk work OUTSIDE any config lock.
     pub fn repair_shortcut(&self, app: &AppHandle, folder_id: String) -> Result<String, String> {
-        self.mutate_config(app, |cfg| {
-            let folder = cfg
-                .folders
-                .get_mut(&folder_id)
-                .ok_or_else(|| format!("Folder '{}' not found", folder_id))?;
+        let folder = self
+            .get_config()
+            .folders
+            .get(&folder_id)
+            .cloned()
+            .ok_or_else(|| format!("Folder '{}' not found", folder_id))?;
 
-            let sc_path = shortcut::repair(app, folder)?;
-            let path_str = sc_path.to_string_lossy().to_string();
-            folder.shortcut_path = Some(path_str.clone());
-            folder.shortcut_status = Some("ok".to_string());
+        let sc_path = shortcut::repair(app, &folder)?;
+        let path_str = sc_path.to_string_lossy().to_string();
+
+        self.mutate_config(app, |cfg| {
+            if let Some(f) = cfg.folders.get_mut(&folder_id) {
+                f.shortcut_path = Some(path_str.clone());
+                f.shortcut_status = Some("ok".to_string());
+            }
             Ok(path_str)
         })
     }
 
-    /// Overlay window label for a folder. One window per folder lets several
-    /// folders stay open at once (pinned windows are never disturbed by
-    /// opening another folder).
-    pub fn overlay_window_label(folder_id: &str) -> String {
-        format!("overlay-{}", folder_id)
+    /// Single reusable overlay window label.
+    pub fn overlay_window_label(_folder_id: &str) -> String {
+        OVERLAY_LABEL.to_string()
     }
 
-    /// Fetch the overlay window for a folder, creating it on demand with the
-    /// same config as the (now removed) static overlay window. Newly created
-    /// windows boot their WebView async and call `overlay_ready` when their
-    /// event listeners are attached.
-    ///
-    /// THREADING: window creation (WebView2) must run on the main thread or
-    /// a plain MTA worker — never on an STA COM thread that doesn't pump
-    /// messages (it hangs). Hook workers are plain threads (no CoInitialize),
-    /// Tauri command workers are fine, and setup pre-creates windows for all
-    /// existing folders on the main thread so steady-state clicks never
-    /// create windows at all.
+    /// Fetch the single reusable overlay window, creating it lazily if missing.
+    /// Setup creates it once on the main thread so the first click opens immediately
+    /// without needing a second click or creating WebView2 on a worker thread.
     pub(crate) fn ensure_overlay_window(
         app: &AppHandle,
         label: &str,
@@ -570,18 +751,7 @@ impl AppState {
         .map_err(|e| format!("create overlay window failed: {}", e))
     }
 
-    /// Forget a window's ready/pending state (called when its window is
-    /// closed, e.g. after its folder was deleted).
-    fn forget_overlay_window(&self, label: &str) {
-        if let Ok(mut ready) = self.ready_windows.lock() {
-            ready.remove(label);
-        }
-        if let Ok(mut pending) = self.pending_opens.lock() {
-            pending.remove(label);
-        }
-    }
-
-    /// Deterministic atomic open folder sequence into its own window.
+    /// Deterministic atomic open folder sequence into the reusable overlay window.
     pub fn open_folder(
         &self,
         app: &AppHandle,
@@ -592,8 +762,10 @@ impl AppState {
         let folder = match cfg.folders.get(folder_id) {
             Some(f) => f.clone(),
             None => {
-                // Dead shortcut was clicked for a deleted folder: clean up orphaned .lnk
-                eprintln!("[DeskFolder] Folder '{}' not found on open. Cleaning up orphaned shortcut.", folder_id);
+                eprintln!(
+                    "[DeskFolder] Folder '{}' not found on open. Cleaning up orphaned shortcut.",
+                    folder_id
+                );
                 let _ = shortcut::remove_by_id(app, folder_id);
                 return Err(format!("Folder '{}' not found", folder_id));
             }
@@ -607,9 +779,9 @@ impl AppState {
         let layout = monitor::compute_layout(folder.apps.len());
         let bounds = monitor::calculate_clamped_bounds(cx, cy, layout, monitor_info);
 
-        let label = Self::overlay_window_label(folder_id);
+        let label = OVERLAY_LABEL.to_string();
         let overlay = Self::ensure_overlay_window(app, &label)?;
-        // Position and resize window in physical pixels
+        let _ = overlay.set_always_on_top(true);
         overlay
             .set_position(PhysicalPosition::new(bounds.x, bounds.y))
             .map_err(|e| format!("set_position failed: {}", e))?;
@@ -617,25 +789,23 @@ impl AppState {
             .set_size(PhysicalSize::new(bounds.width, bounds.height))
             .map_err(|e| format!("set_size failed: {}", e))?;
 
-        // Notify the folder's own overlay window to display this folder.
-        // Targeted emit (only that window's listeners fire) + label in the
-        // payload (frontend ignores payloads for other labels).
         let payload = OpenFolderPayload {
             folder,
             layout,
             window_label: label,
         };
+        if let Ok(mut active) = self.active_overlay_view.lock() {
+            *active = Some((folder_id.to_string(), false));
+        }
         let _ = overlay.emit("open-overlay-folder", payload);
 
-        // Show and focus
         overlay.show().map_err(|e| format!("show overlay failed: {}", e))?;
         overlay.set_focus().map_err(|e| format!("focus overlay failed: {}", e))?;
 
         Ok(())
     }
 
-    /// Mark an overlay WebView as ready, and flush that window's pending open
-    /// request (if any). Each window flushes only its own queue entry.
+    /// Mark the reusable overlay WebView as ready and flush any pending open request.
     pub fn handle_overlay_ready(&self, app: &AppHandle, window_label: &str) {
         {
             let mut ready = self.ready_windows.lock().unwrap_or_else(|e| {
@@ -663,19 +833,67 @@ impl AppState {
         }
     }
 
-    /// Queue or immediately execute an open folder request with instant
-    /// cursor snapshot. Per-window queue: rapid clicks on different folders
-    /// each get their own pending entry instead of overwriting one slot.
-    /// The window is created up-front so a first-ever click boots it and the
-    /// pending request flushes via `overlay_ready` — no more "click twice".
+    /// Handle `--open-folder <id>` coming from a secondary CLI instance (`.lnk` execution).
+    /// - Never teleports/repositions an already-visible popover for the same folder.
+    /// - Ignores delayed subprocess launches within `CLI_OPEN_DEBOUNCE_WINDOW` (2.5s) of an open.
+    /// - Prefers the desktop icon's cached screen anchor over the delayed mouse cursor so the
+    ///   popover always opens at the shortcut icon even if the mouse moved while starting up.
+    pub fn request_open_folder_from_cli(
+        &self,
+        app: &AppHandle,
+        folder_id: String,
+        fallback_cursor: Option<(i32, i32)>,
+    ) {
+        let now = Instant::now();
+        let recently_opened = self
+            .last_folder_open_times
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&folder_id).copied())
+            .map(|prev| should_debounce_open(Some(prev), now, CLI_OPEN_DEBOUNCE_WINDOW))
+            .unwrap_or(false);
+
+        let already_showing_same = {
+            let is_active = self
+                .active_overlay_view
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .map(|(fid, menu)| fid == folder_id && !menu)
+                .unwrap_or(false);
+            let is_vis = app
+                .get_webview_window(OVERLAY_LABEL)
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            is_active && is_vis
+        };
+
+        if recently_opened || already_showing_same {
+            if let Some(w) = app.get_webview_window(OVERLAY_LABEL) {
+                if w.is_visible().unwrap_or(false) {
+                    let _ = w.set_focus();
+                }
+            }
+            return;
+        }
+
+        let anchor = crate::hook::get_cached_icon_anchor(&folder_id).or(fallback_cursor);
+        self.request_open_folder(app, folder_id, anchor);
+    }
+
+    /// Queue or immediately execute an open folder request (debounced against
+    /// duplicate hook + shortcut launches).
     pub fn request_open_folder(
         &self,
         app: &AppHandle,
         folder_id: String,
         cursor: Option<(i32, i32)>,
     ) {
+        if !self.check_and_record_open(&folder_id, false) {
+            return;
+        }
         let initial_cursor = cursor.or_else(|| monitor::get_cursor_pos().ok());
-        let label = Self::overlay_window_label(&folder_id);
+        let label = OVERLAY_LABEL.to_string();
         let ready = self
             .ready_windows
             .lock()
@@ -684,8 +902,6 @@ impl AppState {
         if ready {
             let _ = self.open_folder(app, &folder_id, initial_cursor);
         } else {
-            // Make sure the window exists so its WebView boots; the request
-            // flushes when it reports ready.
             let _ = Self::ensure_overlay_window(app, &label);
             let mut lock = self.pending_opens.lock().unwrap_or_else(|e| {
                 eprintln!("[DeskFolder] pending_opens lock poisoned, recovering");
@@ -702,16 +918,12 @@ impl AppState {
         }
     }
 
-    /// Open desktop right-click context menu into the folder's own window.
-    /// Same per-window ready/pending mechanics as `request_open_folder` so
-    /// the first right-click after (re)start works — no "click twice".
-    pub fn request_context_menu(
-        &self,
-        app: &AppHandle,
-        folder_id: &str,
-        cursor: (i32, i32),
-    ) {
-        let label = Self::overlay_window_label(folder_id);
+    /// Open desktop right-click context menu into the reusable overlay window (debounced).
+    pub fn request_context_menu(&self, app: &AppHandle, folder_id: &str, cursor: (i32, i32)) {
+        if !self.check_and_record_open(folder_id, true) {
+            return;
+        }
+        let label = OVERLAY_LABEL.to_string();
         let ready = self
             .ready_windows
             .lock()
@@ -758,7 +970,6 @@ impl AppState {
         let menu_w = (230.0 * scale) as u32;
         let menu_h = (260.0 * scale) as u32;
 
-        // Clamp coordinates so menu stays fully inside the screen work area
         let mut x = cx;
         let mut y = cy;
         let max_x = monitor_info.work_area.right - menu_w as i32;
@@ -776,8 +987,9 @@ impl AppState {
             y = monitor_info.work_area.top;
         }
 
-        let label = Self::overlay_window_label(folder_id);
+        let label = OVERLAY_LABEL.to_string();
         let overlay = Self::ensure_overlay_window(app, &label)?;
+        let _ = overlay.set_always_on_top(true);
         overlay
             .set_position(PhysicalPosition::new(x, y))
             .map_err(|e| format!("set_position failed: {}", e))?;
@@ -785,6 +997,9 @@ impl AppState {
             .set_size(PhysicalSize::new(menu_w, menu_h))
             .map_err(|e| format!("set_size failed: {}", e))?;
 
+        if let Ok(mut active) = self.active_overlay_view.lock() {
+            *active = Some((folder_id.to_string(), true));
+        }
         let _ = overlay.emit(
             "open-desktop-context-menu",
             OpenMenuPayload {
@@ -801,4 +1016,3 @@ impl AppState {
 pub fn chrono_timestamp() -> String {
     chrono::Utc::now().to_rfc3339()
 }
-

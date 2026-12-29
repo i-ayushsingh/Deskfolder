@@ -38,6 +38,10 @@ pub fn has_dashboard_arg(argv: &[String]) -> bool {
     argv.iter().any(|a| a == "--dashboard" || a == "-d")
 }
 
+pub fn has_background_arg(argv: &[String]) -> bool {
+    argv.iter().any(|a| a == "--background")
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     eprintln!("[DeskFolder] Starting run()...");
@@ -47,7 +51,7 @@ pub fn run() {
             let cursor = crate::monitor::get_cursor_pos().ok();
             let state = app.state::<AppState>();
             if let Some(folder_id) = parse_open_folder_arg(&argv) {
-                state.request_open_folder(app, folder_id, cursor);
+                state.request_open_folder_from_cli(app, folder_id, cursor);
             } else {
                 // Default action for secondary instance without args: show dashboard
                 if let Some(win) = app.get_webview_window("main") {
@@ -92,6 +96,10 @@ pub fn run() {
             commands::open_url,
             commands::overlay_ready,
             commands::quit_app,
+            commands::get_autostart,
+            commands::set_autostart,
+            commands::get_recovery_warning,
+            commands::dismiss_recovery_warning,
         ])
         .setup(|app| {
             eprintln!("[DeskFolder] .setup() starting...");
@@ -106,12 +114,19 @@ pub fn run() {
                 }
             }
 
-            // Hydrate state from disk with recovery.
-            // No startup sweep here: self-reference protection lives at add-time
-            // (see state.rs add_app guard). Deleting at startup risks clobbering
-            // user data on transient exe-path resolution failures.
-            let loaded_config = config::load(app.handle()).unwrap_or_default();
+            // Hydrate state from disk with recovery & corrupt-file preservation.
+            let (loaded_config, recovery_warning) = match config::load_with_notice(app.handle()) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("[DeskFolder] config load failed: {}", e);
+                    (
+                        crate::models::FoldersConfig::default(),
+                        Some(format!("Configuration could not be loaded: {}", e)),
+                    )
+                }
+            };
 
+            let has_recovery_warning = recovery_warning.is_some();
             let state = app.state::<AppState>();
             {
                 let mut lock = state.config.write().unwrap_or_else(|e| {
@@ -120,55 +135,64 @@ pub fn run() {
                 });
                 *lock = loaded_config.clone();
             }
-            // No unconditional save: only persist when a mutation actually occurs.
+            state.set_recovery_warning(recovery_warning);
+            // Populate precomputed hook cache before installing hook.
+            hook::update_hook_cache(&loaded_config);
 
-            // Pre-create one overlay window per folder on the MAIN thread.
-            // WebView2 creation must never run on an STA worker thread (it
-            // hangs), so steady-state clicks reuse these instead of building
-            // windows on the hook path. Failures are isolated per folder.
-            {
-                let folder_ids: Vec<String> =
-                    loaded_config.folders.keys().cloned().collect();
-                for fid in folder_ids {
-                    let label = AppState::overlay_window_label(&fid);
-                    if app.get_webview_window(&label).is_none() {
-                        if let Err(e) = AppState::ensure_overlay_window(app.handle(), &label) {
-                            eprintln!(
-                                "[DeskFolder] Pre-create overlay window '{}' failed: {}",
-                                label, e
-                            );
-                        }
-                    }
+            // Pre-create ONE reusable overlay window on the MAIN thread so the
+            // very first click opens immediately without spawning WebView2 per group.
+            if app.get_webview_window(state::OVERLAY_LABEL).is_none() {
+                if let Err(e) =
+                    AppState::ensure_overlay_window(app.handle(), state::OVERLAY_LABEL)
+                {
+                    eprintln!(
+                        "[DeskFolder] Pre-create reusable overlay window '{}' failed: {}",
+                        state::OVERLAY_LABEL,
+                        e
+                    );
                 }
             }
 
-            // Show main window FIRST (before tray/hook/scan) so UI always appears
-            // even if later steps fail. Isolated: never abort setup.
+            // Decide whether to show the dashboard window:
+            // - Normal launch (no --open-folder and no --background): show dashboard immediately.
+            // - --open-folder cold start (without --dashboard): keep dashboard hidden, open overlay.
+            // - --background (autostart, without --dashboard): keep dashboard hidden in tray.
+            // - Recovery warning present: always show dashboard so the user sees it.
             {
                 let argv: Vec<String> = std::env::args().collect();
                 let target_folder = parse_open_folder_arg(&argv);
+                let show_dash_flag = has_dashboard_arg(&argv);
+                let is_background = has_background_arg(&argv);
                 let startup_cursor = crate::monitor::get_cursor_pos().ok();
-                eprintln!("[DeskFolder] argv: {:?}, target_folder: {:?}", argv, target_folder);
+                eprintln!(
+                    "[DeskFolder] argv: {:?}, target_folder: {:?}, background: {}",
+                    argv, target_folder, is_background
+                );
+
+                let should_show_main =
+                    has_recovery_warning || show_dash_flag || (target_folder.is_none() && !is_background);
+
+                if should_show_main {
+                    if let Some(main_win) = app.get_webview_window("main") {
+                        eprintln!("[DeskFolder] Showing and focusing main window...");
+                        let _ = main_win.show();
+                        let _ = main_win.unminimize();
+                        let _ = main_win.set_always_on_top(true);
+                        let _ = main_win.set_focus();
+                        let _ = main_win.set_always_on_top(false);
+                    } else {
+                        eprintln!("[DeskFolder] ERROR: 'main' webview window not found!");
+                    }
+                }
 
                 if let Some(folder_id) = target_folder {
                     state.request_open_folder(app.handle(), folder_id, startup_cursor);
-                } else if let Some(main_win) = app.get_webview_window("main") {
-                    eprintln!("[DeskFolder] Showing and focusing main window...");
-                    let _ = main_win.show();
-                    let _ = main_win.unminimize();
-                    let _ = main_win.set_always_on_top(true);
-                    let _ = main_win.set_focus();
-                    let _ = main_win.set_always_on_top(false);
-                } else {
-                    eprintln!("[DeskFolder] ERROR: 'main' webview window not found!");
                 }
             }
 
-            // Refresh icon cache directory for full 256x256 high-resolution rendering
-            if let Ok(cache_dir) = icons::icon_cache_dir(app.handle()) {
-                let _ = std::fs::remove_dir_all(&cache_dir);
-                let _ = std::fs::create_dir_all(&cache_dir);
-            }
+            // Do NOT wipe the icon cache at startup: desktop shortcuts point to
+            // cached folder_*.ico files. Missing group icons are regenerated in
+            // the background thread below.
 
             // Setup system tray (isolated: log and continue, never abort setup)
             eprintln!("[DeskFolder] Calling tray::setup...");
@@ -189,17 +213,18 @@ pub fn run() {
                 }
             }
 
-            // Background validation of apps and shortcuts + warm up installed apps cache
-            // (isolated: thread failure must not affect setup)
+            // Background: regenerate missing group icons, validate apps/shortcuts,
+            // and warm up installed apps cache.
             {
                 let handle = app.handle().clone();
                 let spawn_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     std::thread::spawn(move || {
                         let state = handle.state::<AppState>();
+                        let cfg = state.get_config();
+                        icons::regenerate_missing_folder_icons(&handle, &cfg);
                         if let Err(e) = state.validate_all_apps(&handle) {
                             eprintln!("[DeskFolder] Background validate failed: {}", e);
                         }
-                        // Pre-scan and cache installed apps with real icons in background
                         let _ = state.get_or_scan_installed_apps(&handle, false);
                     });
                 }));

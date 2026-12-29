@@ -67,34 +67,97 @@ pub fn extract_icon(app: &AppHandle, target_path: &str) -> Result<String, String
     }
 }
 
-/// Cap icon cache at `max_files` files, deleting oldest by mtime. Best-effort; never errors.
-pub fn prune_icon_cache(app: &AppHandle, max_files: usize) {
-    let dir = match icon_cache_dir(app) {
-        Ok(d) => d,
-        Err(_) => return,
-    };
-    let rd = match fs::read_dir(&dir) {
+/// Cap icon cache at `max_files` files, deleting oldest unprotected files by mtime.
+/// Never deletes any filename in `protected` (lowercase comparison).
+pub fn prune_icon_cache_in_dir(
+    dir: &Path,
+    max_files: usize,
+    protected: &std::collections::HashSet<String>,
+) -> usize {
+    let rd = match fs::read_dir(dir) {
         Ok(r) => r,
-        Err(_) => return,
+        Err(_) => return 0,
     };
-    let mut entries: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    let mut entries: Vec<(std::time::SystemTime, PathBuf, String)> = Vec::new();
     for e in rd.flatten() {
         let p = e.path();
         if !p.is_file() {
             continue;
         }
+        let name_lower = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
         let mt = fs::metadata(&p)
             .and_then(|m| m.modified())
             .unwrap_or(std::time::UNIX_EPOCH);
-        entries.push((mt, p));
+        entries.push((mt, p, name_lower));
     }
     if entries.len() <= max_files {
-        return;
+        return 0;
     }
+    let to_remove = entries.len() - max_files;
     entries.sort_by(|a, b| a.0.cmp(&b.0)); // oldest first
-    for (_, p) in entries.iter().take(entries.len() - max_files) {
-        let _ = fs::remove_file(p);
+    let mut removed = 0usize;
+    for (_, p, name_lower) in entries.iter() {
+        if removed >= to_remove {
+            break;
+        }
+        if protected.contains(name_lower) {
+            continue;
+        }
+        if fs::remove_file(p).is_ok() {
+            removed += 1;
+        }
     }
+    removed
+}
+
+/// Collect lowercase icon filenames currently in use by any folder.
+pub fn protected_icon_filenames(cfg: &crate::models::FoldersConfig) -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
+    for folder in cfg.folders.values() {
+        set.insert(folder_icon_filename(folder).to_ascii_lowercase());
+        if let Some(custom) = &folder.custom_icon_path {
+            if let Some(name) = Path::new(custom).file_name().and_then(|n| n.to_str()) {
+                set.insert(name.to_ascii_lowercase());
+            }
+        }
+        if let Some(sc_path) = &folder.shortcut_path {
+            if let Some(icon_loc) = crate::shortcut::read_shortcut_icon_path(Path::new(sc_path)) {
+                if let Some(name) = icon_loc.file_name().and_then(|n| n.to_str()) {
+                    set.insert(name.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    set
+}
+
+/// Cap icon cache at `max_files` files, deleting oldest by mtime while never
+/// deleting any icon referenced by a current folder or its desktop shortcut.
+pub fn prune_icon_cache(app: &AppHandle, max_files: usize) {
+    let dir = match icon_cache_dir(app) {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+    let mut protected = std::collections::HashSet::new();
+    if let Some(state) = app.try_state::<crate::state::AppState>() {
+        let cfg = state.get_config();
+        protected = protected_icon_filenames(&cfg);
+    } else if let Ok(rd) = fs::read_dir(&dir) {
+        // Fallback if AppState is not yet managed: protect all folder_*.ico files.
+        for e in rd.flatten() {
+            if let Some(name) = e.path().file_name().and_then(|n| n.to_str()) {
+                let lower = name.to_ascii_lowercase();
+                if lower.starts_with("folder_") && lower.ends_with(".ico") {
+                    protected.insert(lower);
+                }
+            }
+        }
+    }
+    prune_icon_cache_in_dir(&dir, max_files, &protected);
 }
 
 /// Simple base64 encoder (no external dep needed — alphabet is standard).
@@ -186,14 +249,9 @@ fn load_or_extract_app_image(app: &AppHandle, app_entry: &crate::models::AppEntr
     None
 }
 
-/// Generate a Windows .ico file for a folder containing a 2x2 grid (or custom icon).
-pub fn generate_folder_icon_ico(
-    app: &AppHandle,
-    folder: &crate::models::Folder,
-) -> Result<PathBuf, String> {
-    let cache_dir = icon_cache_dir(app)?;
-
-    // Compute unique content hash for this folder's visual composition
+/// Deterministic filename for a folder's generated `.ico` file.
+pub fn folder_icon_filename(folder: &crate::models::Folder) -> String {
+    use std::hash::Hasher;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     std::hash::Hash::hash(&folder.id, &mut hasher);
     std::hash::Hash::hash(&folder.grid_preview, &mut hasher);
@@ -202,8 +260,16 @@ pub fn generate_folder_icon_ico(
         std::hash::Hash::hash(&app.icon, &mut hasher);
         std::hash::Hash::hash(&app.path, &mut hasher);
     }
-    use std::hash::Hasher;
-    let icon_filename = format!("folder_{}_{:08x}.ico", folder.id, hasher.finish());
+    format!("folder_{}_{:08x}.ico", folder.id, hasher.finish())
+}
+
+/// Generate a Windows .ico file for a folder containing a 2x2 grid (or custom icon).
+pub fn generate_folder_icon_ico(
+    app: &AppHandle,
+    folder: &crate::models::Folder,
+) -> Result<PathBuf, String> {
+    let cache_dir = icon_cache_dir(app)?;
+    let icon_filename = folder_icon_filename(folder);
     let output_ico = cache_dir.join(&icon_filename);
 
     if output_ico.exists() {
@@ -307,6 +373,41 @@ pub fn generate_folder_icon_ico(
         .map_err(|e| format!("Failed to save folder ico: {}", e))?;
 
     Ok(output_ico)
+}
+
+/// Ensure every folder whose icon `.ico` is missing from the cache has it
+/// regenerated. Does NOT recreate deleted desktop shortcuts; only refreshes
+/// the shell icon notification when a shortcut already exists on disk.
+pub fn regenerate_missing_folder_icons(app: &AppHandle, cfg: &crate::models::FoldersConfig) {
+    let cache_dir = match icon_cache_dir(app) {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+    for folder in cfg.folders.values() {
+        let expected = cache_dir.join(folder_icon_filename(folder));
+        let needs_regen = !expected.exists();
+        if needs_regen {
+            if let Err(e) = generate_folder_icon_ico(app, folder) {
+                eprintln!(
+                    "[DeskFolder] Failed to regenerate missing icon for '{}': {}",
+                    folder.name, e
+                );
+                continue;
+            }
+        }
+        // If the folder's shortcut exists and points to a missing .ico, repair it.
+        if let Some(sc_str) = &folder.shortcut_path {
+            let sc_path = Path::new(sc_str);
+            if sc_path.exists() {
+                let icon_missing = crate::shortcut::read_shortcut_icon_path(sc_path)
+                    .map(|p| !p.exists())
+                    .unwrap_or(needs_regen);
+                if icon_missing {
+                    let _ = crate::shortcut::create_or_update(app, folder);
+                }
+            }
+        }
+    }
 }
 
 /// Helper to load cached icon or extract from exe.

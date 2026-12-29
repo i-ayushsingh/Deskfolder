@@ -109,10 +109,11 @@ pub fn open_folder(
     state.open_folder(&app, &folder_id, None)
 }
 
-/// Close and hide the calling overlay window (per-folder windows: each
-/// overlay hides only itself, other folders stay open).
+/// Close and hide the calling overlay window, clearing the open debounce
+/// so an immediate deliberate reopen works right away.
 #[tauri::command]
-pub fn close_overlay(window: Window) -> Result<(), String> {
+pub fn close_overlay(window: Window, state: State<'_, AppState>) -> Result<(), String> {
+    state.clear_open_debounce();
     window
         .hide()
         .map_err(|e| format!("hide overlay failed: {}", e))?;
@@ -431,6 +432,31 @@ pub fn overlay_ready(app: AppHandle, window: Window, state: State<'_, AppState>)
 pub fn quit_app(app: AppHandle) -> Result<(), String> {
     crate::hook::shutdown_hook();
     app.exit(0);
+    Ok(())
+}
+
+/// Get whether Windows autostart at sign-in is enabled (default OFF).
+#[tauri::command]
+pub fn get_autostart() -> Result<bool, String> {
+    Ok(crate::system::get_autostart_enabled())
+}
+
+/// Enable or disable Windows autostart at sign-in (starts with `--background`).
+#[tauri::command]
+pub fn set_autostart(enabled: bool) -> Result<(), String> {
+    crate::system::set_autostart_enabled(enabled)
+}
+
+/// Retrieve any config/backup recovery warning message recorded at startup.
+#[tauri::command]
+pub fn get_recovery_warning(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    Ok(state.get_recovery_warning())
+}
+
+/// Dismiss the startup config/backup recovery warning banner.
+#[tauri::command]
+pub fn dismiss_recovery_warning(state: State<'_, AppState>) -> Result<(), String> {
+    state.dismiss_recovery_warning();
     Ok(())
 }
 

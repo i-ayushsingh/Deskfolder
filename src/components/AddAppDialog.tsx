@@ -20,7 +20,7 @@ import {
   ArrowRight,
   RotateCw,
 } from "lucide-react";
-import { extractIcon, validateApp, isTauri } from "../lib/tauri";
+import { extractIcon, validateApp, isTauri, isLikelySelfShortcut } from "../lib/tauri";
 import { useFolderStore } from "../lib/store";
 import AppIcon from "./AppIcon";
 import type { AppEntry, InstalledAppEntry } from "../lib/types";
@@ -245,17 +245,7 @@ export const AddAppDialog: React.FC<AddAppDialogProps> = ({
         cleaned = cleaned.slice(1, -1).trim();
       }
 
-      const pathLower = cleaned.toLowerCase();
-      const isDeskFolder =
-        pathLower.includes("deskfolder.exe") ||
-        Object.values(folders).some(
-          (f) =>
-            f.shortcutPath?.toLowerCase() === pathLower ||
-            pathLower.endsWith(`\\${f.name.toLowerCase()}.lnk`) ||
-            pathLower.endsWith(`/${f.name.toLowerCase()}.lnk`)
-        );
-
-      if (isDeskFolder) {
+      if (isLikelySelfShortcut(cleaned, folders)) {
         setErrorMsg("DeskFolder groups cannot be added inside another group");
         return;
       }
@@ -281,17 +271,7 @@ export const AddAppDialog: React.FC<AddAppDialogProps> = ({
       // In Tauri / WebView2, file objects or paths are accessible
       const droppedPath = (file as any).path || file.name;
       if (droppedPath) {
-        const pathLower = droppedPath.toLowerCase();
-        const isDeskFolder =
-          pathLower.includes("deskfolder.exe") ||
-          Object.values(folders).some(
-            (f) =>
-              f.shortcutPath?.toLowerCase() === pathLower ||
-              pathLower.endsWith(`\\${f.name.toLowerCase()}.lnk`) ||
-              pathLower.endsWith(`/${f.name.toLowerCase()}.lnk`)
-          );
-
-        if (isDeskFolder) {
+        if (isLikelySelfShortcut(droppedPath, folders)) {
           setErrorMsg("DeskFolder groups cannot be added inside another group");
           return;
         }
@@ -311,17 +291,7 @@ export const AddAppDialog: React.FC<AddAppDialogProps> = ({
     if (!name.trim() || !path.trim() || busy) return;
     setErrorMsg(null);
 
-    const pathLower = path.trim().toLowerCase();
-    const isDeskFolder =
-      pathLower.includes("deskfolder.exe") ||
-      Object.values(folders).some(
-        (f) =>
-          f.shortcutPath?.toLowerCase() === pathLower ||
-          pathLower.endsWith(`\\${f.name.toLowerCase()}.lnk`) ||
-          pathLower.endsWith(`/${f.name.toLowerCase()}.lnk`)
-      );
-
-    if (isDeskFolder) {
+    if (isLikelySelfShortcut(path.trim(), folders)) {
       setErrorMsg("DeskFolder groups cannot be added inside another group");
       return;
     }
@@ -356,17 +326,7 @@ export const AddAppDialog: React.FC<AddAppDialogProps> = ({
           ],
         });
         if (typeof picked === "string") {
-          const pickedLower = picked.toLowerCase();
-          const isDeskFolder =
-            pickedLower.includes("deskfolder.exe") ||
-            Object.values(folders).some(
-              (f) =>
-                f.shortcutPath?.toLowerCase() === pickedLower ||
-                pickedLower.endsWith(`\\${f.name.toLowerCase()}.lnk`) ||
-                pickedLower.endsWith(`/${f.name.toLowerCase()}.lnk`)
-            );
-
-          if (isDeskFolder) {
+          if (isLikelySelfShortcut(picked, folders)) {
             setErrorMsg("DeskFolder groups cannot be added inside another group");
             return;
           }

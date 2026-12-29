@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Tag name for the release (e.g. v0.2.0)'
+        description: 'Tag name for the release (e.g. v0.2.1)'
         required: false
-        default: 'v0.2.0'
+        default: 'v0.2.1'
 
 jobs:
   release:
@@ -63,7 +63,7 @@ jobs:
           elif [ -n "${{ github.event.inputs.tag_name }}" ]; then
             echo "tag=${{ github.event.inputs.tag_name }}" >> $GITHUB_OUTPUT
           else
-            echo "tag=v0.2.0" >> $GITHUB_OUTPUT
+            echo "tag=v0.2.1" >> $GITHUB_OUTPUT
           fi
 
       - name: Build and Release Tauri app
@@ -78,14 +78,11 @@ jobs:
             
             Mobile-style floating app folders for the Windows desktop.
             
-            ### ✨ Highlights
-            - 🚀 **Mobile-Style Popovers**: Smooth, floating acrylic app groups on your desktop.
-            - ⚡ **Instant Launching**: Single-click to launch any application directly.
-            - 🎨 **Windows 11 Fluent Dark Theme**: Acrylic-style CSS blur, native drop shadows & rounded geometry.
-            - 🔍 **Instant Search & Filter**: Real-time filtering in both popovers and group editor.
-            - 📂 **Multi-Source Add**: Add from Start Menu scan, Explorer drag & drop, clipboard paste, or group-to-group copy.
-            - 🖼️ **Real High-Res Icons**: Automatic Win32 32-bit icon extraction and high-DPI scaling.
-            - 📦 **Atomic Persistence & Backup**: Export / import JSON backups with 1-click recovery.
+            ### 🔧 What's New & Fixed in ${{ steps.tag_info.outputs.tag }}
+            - 🎯 **Desktop Hook Precision & Double-Click Stability**: Matches each group's actual shortcut stem (including Public Desktop collision handling), restricts interception strictly to the real Windows desktop (`Progman`/`WorkerW` → `SHELLDLL_DefView` → `SysListView32`), anchors popovers to the desktop icon center, and cleanly absorbs double-clicks without flashing windows or jumping to a moved mouse cursor.
+            - ⚡ **Zero-COM Hook Callback & Single Reusable Overlay**: Precomputed desktop icon rect cache off-thread, narrowed config write locks, and a single reusable overlay WebView window pre-created at startup.
+            - 🚀 **Opt-In Start with Windows & Tray Hook Toggle**: Enable **Start with Windows** (`--background`) in Settings (default off), hold **Shift** to bypass left/right click interception, or toggle **Pause desktop hook** directly from the system tray.
+            - 🛡️ **Icon Cache Retention & Atomic Config Recovery**: Preserves active group `.ico` files across startups/pruning, uses atomic `MoveFileExW` replacement, preserves `.corrupt.*` config backups with a Dashboard warning banner if unreadable, and inspects `.lnk` target/arguments instead of folder names in self-reference guards.
 
             ### 🖥️ Requirements
             - **Windows 11 build 22000+** (21H2 or later). Older builds show a warning; support is best-effort.
@@ -98,7 +95,7 @@ jobs:
             Get-FileHash DeskFolder_*_x64-setup.exe -Algorithm SHA256
             # compare with the matching line in SHA256SUMS.txt
             ```
-            No auto-updater in 0.2.0 — check this page for new releases.
+            No auto-updater in 0.2.x — check this page for new releases.
             
             ### 📥 Download Installer
             - **NSIS Setup Installer**: `DeskFolder_..._x64-setup.exe` (Recommended - includes auto-uninstaller with app logo)
@@ -119,3 +116,10 @@ jobs:
         with:
           name: SHA256SUMS
           path: SHA256SUMS.txt
+
+      - name: Attach checksums to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          gh release upload "${{ steps.tag_info.outputs.tag }}" SHA256SUMS.txt --clobber || true

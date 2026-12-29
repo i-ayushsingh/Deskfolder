@@ -47,6 +47,7 @@ import {
   showDashboard,
   onOpenOverlayFolder,
   onOpenDesktopContextMenu,
+  isLikelySelfShortcut,
 } from "../lib/tauri";
 import type { AppEntry, Folder } from "../lib/types";
 import AppIcon from "./AppIcon";
@@ -94,12 +95,26 @@ export const Overlay: React.FC<OverlayProps> = ({ devBackdrop = false }) => {
             if (myLabel && payload.window_label && payload.window_label !== myLabel) return;
             snapshotRef.current = payload.folder;
             setLocalView({ kind: "folder", id: payload.folder.id });
+            openRef.current = true;
+            setOpen(true);
+            setIsLocked(false);
+            setSearchQuery("");
+            setContextMenu(null);
+            setLaunchError(null);
+            openTimeRef.current = Date.now();
           }),
           onOpenDesktopContextMenu((payload) => {
             if (cancelled) return;
             if (myLabel && payload.window_label && payload.window_label !== myLabel) return;
             snapshotRef.current = payload.folder;
             setLocalView({ kind: "menu", id: payload.folder.id });
+            openRef.current = true;
+            setOpen(true);
+            setIsLocked(false);
+            setSearchQuery("");
+            setContextMenu(null);
+            setLaunchError(null);
+            openTimeRef.current = Date.now();
           }),
         ]);
         if (cancelled) {
@@ -119,6 +134,10 @@ export const Overlay: React.FC<OverlayProps> = ({ devBackdrop = false }) => {
   }, [myLabel]);
 
   const [open, setOpen] = useState(false);
+  const openRef = useRef(false);
+  useEffect(() => {
+    openRef.current = open;
+  }, [open]);
   const [isLocked, setIsLocked] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
@@ -167,11 +186,11 @@ export const Overlay: React.FC<OverlayProps> = ({ devBackdrop = false }) => {
   }, [folder]);
 
   const dismiss = useCallback(() => {
+    openRef.current = false;
     setOpen(false);
     setIsLocked(false);
     setContextMenu(null);
     isDraggingWindowRef.current = false;
-    setOverlayAlwaysOnTop(false).catch(() => {});
   }, []);
 
   // Global mouseup to reset window dragging state
@@ -299,7 +318,7 @@ export const Overlay: React.FC<OverlayProps> = ({ devBackdrop = false }) => {
   const toggleLock = () => {
     const next = !isLocked;
     setIsLocked(next);
-    setOverlayAlwaysOnTop(next).catch(() => {});
+    setOverlayAlwaysOnTop(true).catch(() => {});
   };
 
   if (!folder) return null;
@@ -351,7 +370,13 @@ export const Overlay: React.FC<OverlayProps> = ({ devBackdrop = false }) => {
       )}
       style={{ paddingTop: 4 }}
     >
-      <AnimatePresence onExitComplete={() => closeOverlay().catch(() => {})}>
+      <AnimatePresence
+        onExitComplete={() => {
+          if (!openRef.current) {
+            closeOverlay().catch(() => {});
+          }
+        }}
+      >
         {open && (
           <motion.div
             ref={overlayRef}
@@ -379,11 +404,7 @@ export const Overlay: React.FC<OverlayProps> = ({ devBackdrop = false }) => {
                 const filePath = (file as any).path || file.name;
                 if (!filePath) continue;
 
-                const pathLower = filePath.toLowerCase();
-                if (
-                  pathLower.includes("deskfolder.exe") ||
-                  (pathLower.endsWith(".lnk") && pathLower.includes(folder.name.toLowerCase()))
-                ) {
+                if (isLikelySelfShortcut(filePath, folders)) {
                   continue;
                 }
 
@@ -471,14 +492,51 @@ export const Overlay: React.FC<OverlayProps> = ({ devBackdrop = false }) => {
             ) : (
               /* Standard Folder Popover Card */
               <>
-                {/* Top Draggable Header Bar */}
+                {/* Top Draggable Header Bar — requires real drag movement (>=4px with left button held)
+                    so clicking or double-clicking never posts an orphan Win32 HTCAPTION move loop */}
                 <div
+                  onDoubleClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                  }}
                   onMouseDown={(e) => {
-                    if (e.button === 0 && !(e.target as HTMLElement).closest(".no-drag")) {
-                      isDraggingWindowRef.current = true;
-                      lastWindowDragTimeRef.current = Date.now();
-                      startOverlayDragging();
+                    if (
+                      e.button !== 0 ||
+                      e.detail > 1 ||
+                      (e.target as HTMLElement).closest(".no-drag")
+                    ) {
+                      return;
                     }
+                    const startX = e.screenX;
+                    const startY = e.screenY;
+
+                    const cleanup = () => {
+                      window.removeEventListener("mousemove", onMove);
+                      window.removeEventListener("mouseup", onUp);
+                    };
+
+                    const onMove = (ev: MouseEvent) => {
+                      if ((ev.buttons & 1) !== 1) {
+                        cleanup();
+                        return;
+                      }
+                      if (
+                        Math.abs(ev.screenX - startX) >= 4 ||
+                        Math.abs(ev.screenY - startY) >= 4
+                      ) {
+                        cleanup();
+                        isDraggingWindowRef.current = true;
+                        lastWindowDragTimeRef.current = Date.now();
+                        startOverlayDragging();
+                      }
+                    };
+
+                    const onUp = () => {
+                      cleanup();
+                    };
+
+                    window.addEventListener("mousemove", onMove);
+                    window.addEventListener("mouseup", onUp);
                   }}
                   className="flex items-center justify-between px-3 pt-2.5 pb-1 cursor-move select-none"
                 >

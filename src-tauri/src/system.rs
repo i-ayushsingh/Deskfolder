@@ -54,6 +54,107 @@ pub fn get_system_accent_color() -> String {
     "#0078d4".to_string()
 }
 
+/// Check whether DeskFolder is registered to start automatically at Windows sign-in
+/// (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\DeskFolder`).
+/// Default is OFF — nothing is written until the user explicitly enables it.
+pub fn get_autostart_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::core::w;
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+            REG_VALUE_TYPE,
+        };
+
+        unsafe {
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+            .is_ok()
+            {
+                let mut val_type = REG_VALUE_TYPE(0);
+                let mut size: u32 = 0;
+                let res = RegQueryValueExW(
+                    hkey,
+                    w!("DeskFolder"),
+                    None,
+                    Some(&mut val_type),
+                    None,
+                    Some(&mut size),
+                );
+                let _ = RegCloseKey(hkey);
+                return res.is_ok() && size > 0;
+            }
+        }
+    }
+    false
+}
+
+/// Enable or disable DeskFolder autostart at Windows sign-in (starts with `--background`).
+pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::w;
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+            KEY_SET_VALUE, REG_SZ,
+        };
+
+        unsafe {
+            let mut hkey = HKEY::default();
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+            .ok()
+            .map_err(|e| format!("Failed to open Run registry key: {}", e))?;
+
+            let result = if enabled {
+                let exe = match std::env::current_exe() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = RegCloseKey(hkey);
+                        return Err(format!("Failed to resolve exe path: {}", e));
+                    }
+                };
+                let cmd = format!("\"{}\" --background", exe.display());
+                let wide: Vec<u16> = std::ffi::OsStr::new(&cmd)
+                    .encode_wide()
+                    .chain(Some(0))
+                    .collect();
+                let byte_slice = std::slice::from_raw_parts(
+                    wide.as_ptr() as *const u8,
+                    wide.len() * std::mem::size_of::<u16>(),
+                );
+                RegSetValueExW(hkey, w!("DeskFolder"), 0, REG_SZ, Some(byte_slice))
+                    .ok()
+                    .map_err(|e| format!("Failed to write Run registry value: {}", e))
+            } else {
+                // Deleting a missing value is harmless (treat as already disabled).
+                let _ = RegDeleteValueW(hkey, w!("DeskFolder"));
+                Ok(())
+            };
+
+            let _ = RegCloseKey(hkey);
+            result
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Err("Autostart is only supported on Windows".to_string())
+    }
+}
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

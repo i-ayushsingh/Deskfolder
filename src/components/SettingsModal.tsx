@@ -2,10 +2,10 @@
 // DeskFolder — Global Application Settings Modal
 // ============================================================
 
-import React from "react";
+import React, { useEffect, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { X, Settings, ExternalLink, Github, User } from "lucide-react";
-import { openExternalUrl } from "../lib/tauri";
+import { X, Settings, ExternalLink, Github, User, Power } from "lucide-react";
+import { getAutostart, setAutostart, openExternalUrl } from "../lib/tauri";
 import { APP_VERSION, RELEASES_URL } from "../lib/version";
 
 interface SettingsModalProps {
@@ -17,6 +17,43 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   onClose,
 }) => {
+  const [autostart, setAutostartState] = useState(false);
+  const [autostartBusy, setAutostartBusy] = useState(false);
+  const [autostartError, setAutostartError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    setAutostartError(null);
+    getAutostart()
+      .then((enabled) => {
+        if (!cancelled) setAutostartState(enabled);
+      })
+      .catch(() => {
+        if (!cancelled) setAutostartState(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
+
+  const handleToggleAutostart = async () => {
+    if (autostartBusy) return;
+    const next = !autostart;
+    setAutostartBusy(true);
+    setAutostartError(null);
+    try {
+      await setAutostart(next);
+      setAutostartState(next);
+    } catch (err: any) {
+      setAutostartError(
+        typeof err === "string" ? err : err?.message || "Failed to update startup setting"
+      );
+    } finally {
+      setAutostartBusy(false);
+    }
+  };
+
   return (
     <AnimatePresence>
       {open && (
@@ -61,6 +98,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </button>
                   .
                 </p>
+              </div>
+
+              {/* Start with Windows (Opt-in, default off) */}
+              <div className="p-3.5 rounded-xl bg-[#2b2c32] border border-white/[0.04]">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-8 h-8 rounded-lg bg-white/[0.06] flex items-center justify-center text-neutral-300 shrink-0">
+                      <Power size={15} />
+                    </div>
+                    <div className="flex flex-col min-w-0">
+                      <span className="text-xs font-semibold text-white">
+                        Start with Windows
+                      </span>
+                      <span className="text-[11px] text-neutral-400">
+                        Launch quietly in the tray so desktop clicks work after reboot.
+                      </span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={autostart}
+                    disabled={autostartBusy}
+                    onClick={handleToggleAutostart}
+                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                      autostart ? "bg-sky-500" : "bg-white/[0.15]"
+                    } ${autostartBusy ? "opacity-60" : ""}`}
+                    title={autostart ? "Disable autostart" : "Enable autostart"}
+                  >
+                    <span
+                      className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                        autostart ? "translate-x-[18px]" : "translate-x-[3px]"
+                      }`}
+                    />
+                  </button>
+                </div>
+                {autostartError && (
+                  <p className="mt-2 text-[11px] text-red-400">{autostartError}</p>
+                )}
               </div>
 
               {/* Version Status */}

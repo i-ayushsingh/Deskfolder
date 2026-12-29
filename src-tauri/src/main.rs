@@ -2,12 +2,27 @@
 // DeskFolder — Binary entry point
 // ============================================================
 //
-// Explicit AppUserModelID registration before any window creation
-// ensures taskbar uses DeskFolder's official logo.
+// Always use the Windows GUI subsystem (even in debug builds) so launching a
+// desktop `.lnk` shortcut (`deskfolder.exe --open-folder "<id>"`) from Explorer
+// NEVER flashes a `conhost.exe` / Windows Terminal window. When launched from a
+// terminal (`tauri dev` / PowerShell), inherited pipes still receive stdout/stderr,
+// and in debug builds we attach to the parent console if one exists.
 
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![windows_subsystem = "windows"]
 
 fn main() {
+    #[cfg(all(windows, debug_assertions))]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn AttachConsole(dwProcessId: u32) -> i32;
+        }
+        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+
     #[cfg(windows)]
     {
         use windows::core::HSTRING;

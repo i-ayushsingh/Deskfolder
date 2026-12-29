@@ -21,7 +21,7 @@
 
 Windows desktop folders are clunky — double-clicking one rips open a full-screen File Explorer window that clutters your workspace and disrupts your focus.
 
-**DeskFolder** brings the fluid, mobile-style **"App Folder"** experience (inspired by iOS home screen groups and Android app drawers) natively to Windows: a sleek, floating acrylic popover that appears right below your desktop icon with **instant single-click app launching**.
+- **DeskFolder** brings the fluid, mobile-style **"App Folder"** experience (inspired by iOS home screen groups and Android app drawers) natively to Windows: a sleek, floating acrylic-style popover rendered in a single reusable overlay window right below your desktop icon with **instant single-click app launching**.
 
 ---
 
@@ -35,8 +35,9 @@ Windows desktop folders are clunky — double-clicking one rips open a full-scre
 
 ## ✨ Features
 
-- 📱 **Mobile-Style Desktop Popovers**: Click any group icon on your desktop to trigger a lightweight floating popover right at your cursor position.
-- ⚡ **Instant Single-Click Launch**: Launch apps directly with zero delay and detached process execution.
+- 📱 **Mobile-Style Desktop Popovers**: Click any group icon on your desktop to open a lightweight floating popover right at your cursor position (reusing a single overlay WebView window across all groups).
+- ⚡ **Instant Single-Click Launch & Hook Controls**: Single-click launching scoped strictly to the real Windows desktop (`Progman`/`WorkerW` → `SHELLDLL_DefView` → `SysListView32`), matching each group's actual shortcut filename stem. Hold **Shift** to bypass interception on either left-click or right-click, and toggle **Pause desktop hook** anytime from the system tray.
+- 🚀 **Opt-In Start with Windows**: Disabled by default. Enable **Start with Windows** in Settings to launch quietly in the system tray (`--background`) after sign-in so desktop shortcuts stay active.
 - 🎨 **Windows 11 Native Fluent Dark Theme**: Acrylic-style (CSS) blur, native drop shadows, and clean rounded geometry.
 - 🔍 **In-Popover Live Search**: Real-time search in large folder popovers ($\ge 5$ apps) for immediate keyboard navigation.
 - 🖼️ **High-Res Win32 Icon Extractor**: Automatic 32-bit icon extraction for `.exe` and `.lnk` files with crisp high-DPI scaling.
@@ -55,8 +56,11 @@ Windows desktop folders are clunky — double-clicking one rips open a full-scre
   - **JSON Backup Export & Import**: Backup your entire configuration to JSON and restore in one click.
   - **Windows 11 Toast Notifications**: Clean bottom-right toast notifications for feedback.
 - 🛡️ **Robust Persistence & Safety**:
-  - Name-keyed shortcuts with collision suffix prevent broken links and naming collisions.
-  - Atomic file swaps with `.bak` recovery safeguard against crashes or power loss.
+  - Name-keyed shortcuts with collision suffixes covering both the user Desktop and Public Desktop, plus desktop-contained ownership checks before deletion.
+  - Self-reference guards inspect shortcut target executable and `--open-folder` arguments instead of folder names (so a real `Chrome.lnk` can be added to a group named `"Chrome"`).
+  - Atomic Windows file replacement (`MoveFileExW`) preserves the existing config file on failure, keeps `.bak` recovery, and preserves timestamped `.corrupt.*` copies with a Dashboard warning banner if both config and backup are unreadable.
+  - Icon cache pruning protects active group `.ico` files; startup no longer wipes cached icons and regenerates any missing group `.ico` files.
+  - Tauri `assetProtocol` scope is restricted to `$APPDATA/icons/**`.
   - Global Error Boundary protects against UI exceptions with user-friendly recovery.
 
 ---
@@ -95,7 +99,7 @@ graph TD
 | **Animations** | [Framer Motion](https://www.framer.com/motion/) | Smooth spring physics & fluid transitions |
 | **Drag & Drop** | [@dnd-kit](https://dndkit.com/) | Reordering apps and dashboard group cards |
 | **System Integrations** | Win32 API (`windows-rs`) | Multi-monitor DPI clamping, single-click hook, icon extraction, detached process execution |
-| **Shortcut Engine** | `lnks` | Deterministic `.lnk` creation and resolution |
+| **Shortcut Engine** | `lnks` + Win32 Shell COM | Name-keyed `.lnk` creation with collision suffixes, target/argument verification, and safe deletion |
 | **Packaging** | NSIS + WiX MSI | Branded Windows setup installer & uninstaller |
 
 ---
@@ -105,7 +109,7 @@ graph TD
 ### Download Pre-built Installer
 Download the latest **NSIS Setup Installer (`.exe`)** or **MSI Package** from [GitHub Releases](https://github.com/i-ayushsingh/Deskfolder/releases).
 
-1. Run `DeskFolder_0.2.0_x64-setup.exe` to install.
+1. Run `DeskFolder_0.2.1_x64-setup.exe` to install.
 2. Launch **DeskFolder** from your Start Menu or Desktop.
 3. Click **"+" (Add New Group)** to create your first desktop folder.
 4. Add your favorite apps via Start Menu search, drag-and-drop, or clipboard paste.
@@ -135,7 +139,7 @@ cd Deskfolder
 # 2. Install dependencies
 npm install
 
-# 3. Run backend tests (15 unit and integration tests)
+# 3. Run backend tests (28 unit tests)
 cd src-tauri
 cargo test
 cd ..
@@ -148,8 +152,8 @@ npm run tauri:build
 ```
 
 Installer packages are generated under `src-tauri/target/release/bundle/`:
-- `nsis/DeskFolder_0.2.0_x64-setup.exe` — Branded NSIS installer with uninstaller
-- `msi/DeskFolder_0.2.0_x64_en-US.msi` — Windows MSI installer
+- `nsis/DeskFolder_0.2.1_x64-setup.exe` — Branded NSIS installer with uninstaller
+- `msi/DeskFolder_0.2.1_x64_en-US.msi` — Windows MSI installer
 
 ---
 

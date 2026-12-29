@@ -1,6 +1,6 @@
 {
   "name": "deskfolder",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "Mobile-style floating app folders for the Windows desktop, built with Tauri v2, React, TypeScript, and Rust.",
   "author": "Ayush Singh <https://github.com/i-ayushsingh>",

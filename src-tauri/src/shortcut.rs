@@ -46,8 +46,53 @@ pub fn sanitize_name(name: &str) -> String {
 }
 
 /// First-8-chars of a folder id for collision suffixes.
-fn id_prefix(id: &str) -> String {
+pub(crate) fn id_prefix(id: &str) -> String {
     id.chars().take(8).collect()
+}
+
+/// Resolve the Public Desktop directory (if available).
+pub fn public_desktop_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Ok(public_dir) = std::env::var("PUBLIC") {
+            let p = PathBuf::from(public_dir).join("Desktop");
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// True if `dir` contains any entry whose filename stem matches `stem` (case-insensitive)
+/// — e.g. `Chrome.lnk`, `Chrome.url`, `Chrome.exe`, or a folder named `Chrome`.
+pub fn dir_has_same_stem(dir: &Path, stem: &str) -> bool {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if let Some(s) = p.file_stem().and_then(|s| s.to_str()) {
+            if s.eq_ignore_ascii_case(stem) {
+                return true;
+            }
+        }
+        if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
+            if n.eq_ignore_ascii_case(stem) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True if a same-named `.lnk` or desktop item exists on the Public Desktop.
+pub fn has_public_desktop_collision(stem: &str) -> bool {
+    match public_desktop_dir() {
+        Some(pub_dir) => dir_has_same_stem(&pub_dir, stem),
+        None => false,
+    }
 }
 
 /// Resolve the user's Desktop directory.
@@ -78,36 +123,63 @@ pub fn shortcut_path_for_folder(app: &AppHandle, folder: &Folder) -> Result<Path
     shortcut_path_for_folder_id(app, &folder.name, &folder.id)
 }
 
+/// Collision-aware path calculation in explicit directories (unit-testable
+/// without touching the user's real Desktop).
+///
+/// Checks both `user_desk` and optional `public_desk`. If a foreign item with
+/// the same stem exists on either desktop, returns `<name> (<id-prefix>).lnk`.
+pub fn shortcut_path_for_folder_id_in_dirs<F>(
+    user_desk: &Path,
+    public_desk: Option<&Path>,
+    name: &str,
+    id: &str,
+    read_owner_id: F,
+) -> PathBuf
+where
+    F: Fn(&Path) -> Option<String>,
+{
+    let clean_name = sanitize_name(name);
+    let base = user_desk.join(format!("{}.lnk", clean_name));
+    let suffixed = user_desk.join(format!("{} ({}).lnk", clean_name, id_prefix(id)));
+
+    // If a same-named item exists on the Public Desktop, always suffix so Windows
+    // Explorer never shows two identical desktop icon labels.
+    let public_collision = public_desk
+        .map(|pd| dir_has_same_stem(pd, &clean_name))
+        .unwrap_or(false);
+    if public_collision {
+        return suffixed;
+    }
+
+    if !base.exists() {
+        return base;
+    }
+
+    // Existing file is ours (same id) → reuse.
+    if let Some(existing_id) = read_owner_id(&base) {
+        if existing_id == id {
+            return base;
+        }
+        // Same name, different DeskFolder id → suffixed.
+        return suffixed;
+    }
+
+    // Foreign or unreadable .lnk with same name → never clobber, use suffixed name.
+    suffixed
+}
+
 /// Collision-aware path: base `<name>.lnk`, or `<name> (<id-prefix>).lnk`
-/// when a same-name .lnk for a different id already exists.
+/// when a same-name .lnk for a different id or foreign/public item already exists.
 pub fn shortcut_path_for_folder_id(app: &AppHandle, name: &str, id: &str) -> Result<PathBuf, String> {
     let desk = desktop_dir(app)?;
-    let clean_name = sanitize_name(name);
-    let base = desk.join(format!("{}.lnk", clean_name));
-    if !base.exists() {
-        return Ok(base);
-    }
-    // Existing file is ours (same id) → reuse.
-    if let Some(existing_id) = read_shortcut_folder_id(&base) {
-        if existing_id == id {
-            return Ok(base);
-        }
-    } else if !is_deskfolder_owned(&base) {
-        // Foreign .lnk with same name — never clobber, use suffixed name.
-        return Ok(desk.join(format!("{} ({}).lnk", clean_name, id_prefix(id))));
-    } else {
-        // Owned but unreadable id → treat as collision to be safe.
-        // If description matches but args unreadable, still suffix unless filename already has our suffix.
-        if base.to_string_lossy().contains(&id_prefix(id)) {
-            return Ok(base);
-        }
-    }
-    // Same name, different id → suffixed.
-    // If base already is our suffixed path, keep it.
-    let suffixed = desk.join(format!("{} ({}).lnk", clean_name, id_prefix(id)));
-    // If suffixed exists and belongs to us, reuse; else still return suffixed
-    // (first-8 of UUID is effectively unique per folder).
-    Ok(suffixed)
+    let pub_desk = public_desktop_dir();
+    Ok(shortcut_path_for_folder_id_in_dirs(
+        &desk,
+        pub_desk.as_deref(),
+        name,
+        id,
+        read_shortcut_folder_id,
+    ))
 }
 
 /// Legacy filename helper for backward cleanup.
@@ -145,8 +217,8 @@ impl Drop for ComApt {
     }
 }
 
-/// Read (args, description) from a .lnk via COM. None on failure / non-Windows.
-fn read_lnk_meta(path: &Path) -> Option<(String, String)> {
+/// Read (target, args, description) from a .lnk via COM. None on failure / non-Windows.
+fn read_lnk_full_meta(path: &Path) -> Option<(String, String, String)> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -163,10 +235,17 @@ fn read_lnk_meta(path: &Path) -> Option<(String, String)> {
             let persist: IPersistFile = link.cast().ok()?;
             let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
             persist.Load(PCWSTR::from_raw(wide.as_ptr()), STGM_READ).ok()?;
+            let mut target_buf = [0u16; 1024];
+            let mut find_data = std::mem::zeroed();
+            let _ = link.GetPath(&mut target_buf, &mut find_data, 0);
             let mut args_buf = [0u16; 1024];
             let mut desc_buf = [0u16; 1024];
             let _ = link.GetArguments(&mut args_buf);
             let _ = link.GetDescription(&mut desc_buf);
+            let target = String::from_utf16_lossy(&target_buf)
+                .trim_matches(char::from(0))
+                .trim()
+                .to_string();
             let args = String::from_utf16_lossy(&args_buf)
                 .trim_matches(char::from(0))
                 .trim()
@@ -175,7 +254,7 @@ fn read_lnk_meta(path: &Path) -> Option<(String, String)> {
                 .trim_matches(char::from(0))
                 .trim()
                 .to_string();
-            Some((args, descr))
+            Some((target, args, descr))
         }
     }
     #[cfg(not(windows))]
@@ -183,6 +262,93 @@ fn read_lnk_meta(path: &Path) -> Option<(String, String)> {
         let _ = path;
         None
     }
+}
+
+/// Read the icon file path configured on a `.lnk` via COM.
+pub fn read_shortcut_icon_path(path: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::{Interface, PCWSTR};
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CLSCTX_INPROC_SERVER, IPersistFile, STGM_READ,
+        };
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+        let _guard = ComApt::new();
+        unsafe {
+            let link: IShellLinkW =
+                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+            let persist: IPersistFile = link.cast().ok()?;
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            persist.Load(PCWSTR::from_raw(wide.as_ptr()), STGM_READ).ok()?;
+            let mut icon_buf = [0u16; 1024];
+            let mut idx: i32 = 0;
+            link.GetIconLocation(&mut icon_buf, &mut idx).ok()?;
+            let icon_str = String::from_utf16_lossy(&icon_buf)
+                .trim_matches(char::from(0))
+                .trim()
+                .to_string();
+            if icon_str.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(icon_str))
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Read (args, description) from a .lnk via COM. None on failure / non-Windows.
+fn read_lnk_meta(path: &Path) -> Option<(String, String)> {
+    read_lnk_full_meta(path).map(|(_, args, descr)| (args, descr))
+}
+
+/// Check if a `.lnk` shortcut belongs to DeskFolder by inspecting its TARGET
+/// executable and ARGUMENTS (NOT its filename or description).
+pub fn is_deskfolder_shortcut_file(path: &Path) -> bool {
+    if !path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.eq_ignore_ascii_case("lnk"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let Some((target, args, _)) = read_lnk_full_meta(path) else {
+        return false;
+    };
+    is_deskfolder_target_or_args(&target, &args)
+}
+
+/// Pure helper: true if target executable is DeskFolder (or current_exe) or
+/// args contain `--open-folder`.
+pub fn is_deskfolder_target_or_args(target: &str, args: &str) -> bool {
+    let target_trim = target.trim();
+    if !target_trim.is_empty() {
+        let is_df_name = Path::new(target_trim)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case("deskfolder.exe"))
+            .unwrap_or(false);
+        if is_df_name {
+            return true;
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if exe
+                .to_str()
+                .map(|s| s.eq_ignore_ascii_case(target_trim))
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+    }
+    args.contains("--open-folder")
 }
 
 /// Extract folder id from `--open-folder "<id>"` args.
@@ -254,39 +420,67 @@ fn notify_delete(path: &Path) {
     }
 }
 
-/// Delete only if inside desktop + `.lnk` + DeskFolder-owned (+ optional id match).
-/// Never trust stored paths blindly. Returns Err and refuses otherwise.
-fn safe_delete_lnk(app: &AppHandle, candidate: &Path, expected_id: Option<&str>) -> Result<(), String> {
-    let desk = desktop_dir(app)?;
-    let abs = check_inside_desktop(&desk, candidate)?;
+/// Testable core of `safe_delete_lnk`: refuses paths outside `desktop`,
+/// non-`.lnk` extensions, non-DeskFolder-owned shortcuts, and id mismatches.
+pub(crate) fn safe_delete_lnk_in_dir<FOwned, FId>(
+    desk: &Path,
+    candidate: &Path,
+    expected_id: Option<&str>,
+    is_owned: FOwned,
+    read_id: FId,
+) -> Result<(), String>
+where
+    FOwned: Fn(&Path) -> bool,
+    FId: Fn(&Path) -> Option<String>,
+{
+    let abs = check_inside_desktop(desk, candidate)?;
     if !candidate.exists() && !abs.exists() {
         return Ok(());
     }
     // Legacy DeskFolder_<id>.lnk: filename itself encodes ownership.
     let is_legacy_match = match expected_id {
         Some(id) => {
-            if let Ok(legacy) = legacy_shortcut_path(app, id) {
-                legacy.file_name() == candidate.file_name()
-            } else {
-                false
-            }
+            let safe_id: String = id
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            let expected_name = format!("DeskFolder_{}.lnk", safe_id);
+            candidate
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.eq_ignore_ascii_case(&expected_name))
+                .unwrap_or(false)
         }
         None => false,
     };
-    let owned = is_deskfolder_owned(candidate) || is_legacy_match;
+    let owned = is_owned(candidate) || is_legacy_match;
     if !owned {
         eprintln!("[DeskFolder] refusing delete: not DeskFolder-owned: {:?}", candidate);
         return Err(format!("refusing delete: not DeskFolder-owned: {:?}", candidate));
     }
     if let Some(id) = expected_id {
-        if let Some(found) = read_shortcut_folder_id(candidate) {
+        if let Some(found) = read_id(candidate) {
             if found != id && !is_legacy_match {
-                eprintln!("[DeskFolder] refusing delete: id mismatch (found {}, want {}): {:?}", found, id, candidate);
-                return Err(format!("refusing delete: shortcut belongs to different folder: {:?}", candidate));
+                eprintln!(
+                    "[DeskFolder] refusing delete: id mismatch (found {}, want {}): {:?}",
+                    found, id, candidate
+                );
+                return Err(format!(
+                    "refusing delete: shortcut belongs to different folder: {:?}",
+                    candidate
+                ));
             }
         }
     }
     std::fs::remove_file(candidate).map_err(|e| format!("remove {:?}: {}", candidate, e))?;
+    Ok(())
+}
+
+/// Delete only if inside desktop + `.lnk` + DeskFolder-owned (+ optional id match).
+/// Never trust stored paths blindly. Returns Err and refuses otherwise.
+fn safe_delete_lnk(app: &AppHandle, candidate: &Path, expected_id: Option<&str>) -> Result<(), String> {
+    let desk = desktop_dir(app)?;
+    safe_delete_lnk_in_dir(&desk, candidate, expected_id, is_deskfolder_owned, read_shortcut_folder_id)?;
     notify_delete(candidate);
     Ok(())
 }

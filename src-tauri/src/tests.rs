@@ -353,4 +353,418 @@ mod tests {
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
+
+    // ------------------------------------------------------------
+    // 7. Name Collisions (User Desktop + Public Desktop, temp dirs only)
+    // ------------------------------------------------------------
+    #[test]
+    fn test_shortcut_collision_foreign_on_user_desktop() {
+        let base = std::env::temp_dir().join(format!("deskfolder_coll_user_{}", Uuid::new_v4()));
+        let user_desk = base.join("user_desktop");
+        let pub_desk = base.join("public_desktop");
+        fs::create_dir_all(&user_desk).unwrap();
+        fs::create_dir_all(&pub_desk).unwrap();
+
+        // Foreign Chrome.lnk exists on user desktop (owner returns None).
+        fs::write(user_desk.join("Chrome.lnk"), b"foreign").unwrap();
+
+        let id = "12345678-aaaa-bbbb-cccc-ddddeeeeffff";
+        let chosen = crate::shortcut::shortcut_path_for_folder_id_in_dirs(
+            &user_desk,
+            Some(&pub_desk),
+            "Chrome",
+            id,
+            |_| None,
+        );
+        assert_eq!(chosen, user_desk.join("Chrome (12345678).lnk"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_shortcut_collision_same_id_reuses_base() {
+        let base = std::env::temp_dir().join(format!("deskfolder_coll_reuse_{}", Uuid::new_v4()));
+        let user_desk = base.join("user_desktop");
+        let pub_desk = base.join("public_desktop");
+        fs::create_dir_all(&user_desk).unwrap();
+        fs::create_dir_all(&pub_desk).unwrap();
+
+        fs::write(user_desk.join("Chrome.lnk"), b"ours").unwrap();
+
+        let id = "12345678-aaaa-bbbb-cccc-ddddeeeeffff";
+        let chosen = crate::shortcut::shortcut_path_for_folder_id_in_dirs(
+            &user_desk,
+            Some(&pub_desk),
+            "Chrome",
+            id,
+            |_| Some(id.to_string()),
+        );
+        assert_eq!(chosen, user_desk.join("Chrome.lnk"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_shortcut_collision_other_folder_id() {
+        let base = std::env::temp_dir().join(format!("deskfolder_coll_other_{}", Uuid::new_v4()));
+        let user_desk = base.join("user_desktop");
+        fs::create_dir_all(&user_desk).unwrap();
+        fs::write(user_desk.join("Tools.lnk"), b"other-folder").unwrap();
+
+        let chosen = crate::shortcut::shortcut_path_for_folder_id_in_dirs(
+            &user_desk,
+            None,
+            "Tools",
+            "abcdef01-0000-0000-0000-000000000000",
+            |_| Some("99999999-0000-0000-0000-000000000000".to_string()),
+        );
+        assert_eq!(chosen, user_desk.join("Tools (abcdef01).lnk"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_shortcut_collision_public_desktop_forces_suffix() {
+        let base = std::env::temp_dir().join(format!("deskfolder_coll_pub_{}", Uuid::new_v4()));
+        let user_desk = base.join("user_desktop");
+        let pub_desk = base.join("public_desktop");
+        fs::create_dir_all(&user_desk).unwrap();
+        fs::create_dir_all(&pub_desk).unwrap();
+
+        // Same-named shortcut exists on Public Desktop.
+        fs::write(pub_desk.join("Chrome.lnk"), b"public-chrome").unwrap();
+
+        let id = "deadbeef-1111-2222-3333-444455556666";
+        let chosen = crate::shortcut::shortcut_path_for_folder_id_in_dirs(
+            &user_desk,
+            Some(&pub_desk),
+            "Chrome",
+            id,
+            |_| None,
+        );
+        assert_eq!(chosen, user_desk.join("Chrome (deadbeef).lnk"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    // ------------------------------------------------------------
+    // 8. Hook Name Matching Tests (actual stem, hidden/visible ext, Public Desktop)
+    // ------------------------------------------------------------
+    #[test]
+    fn test_hook_matches_actual_shortcut_stem_not_folder_name() {
+        let mut cfg = FoldersConfig::default();
+        cfg.folders.insert(
+            "12345678-aaaa".to_string(),
+            Folder {
+                id: "12345678-aaaa".to_string(),
+                name: "Chrome".to_string(),
+                apps: vec![],
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                shortcut_path: Some(r"C:\Users\Test\Desktop\Chrome (12345678).lnk".to_string()),
+                shortcut_status: Some("ok".to_string()),
+                icon_type: None,
+                custom_icon_path: None,
+                grid_preview: None,
+                columns: None,
+                layout: None,
+                show_header: None,
+                show_labels: None,
+                show_on_tray: None,
+                sort_by: None,
+            },
+        );
+        // Folder without a shortcut path must not hijack anything by display name.
+        cfg.folders.insert(
+            "no-shortcut".to_string(),
+            Folder {
+                id: "no-shortcut".to_string(),
+                name: "Firefox".to_string(),
+                apps: vec![],
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                shortcut_path: None,
+                shortcut_status: Some("missing".to_string()),
+                icon_type: None,
+                custom_icon_path: None,
+                grid_preview: None,
+                columns: None,
+                layout: None,
+                show_header: None,
+                show_labels: None,
+                show_on_tray: None,
+                sort_by: None,
+            },
+        );
+
+        let entries = crate::hook::build_hook_entries(&cfg, |_| false);
+        assert_eq!(entries.len(), 1);
+
+        // Must NOT match foreign real Chrome icon!
+        assert!(crate::hook::match_accessible_label(&entries, "Chrome").is_none());
+        assert!(crate::hook::match_accessible_label(&entries, "Chrome.lnk").is_none());
+        assert!(crate::hook::match_accessible_label(&entries, "Firefox").is_none());
+
+        // Must match actual shortcut stem with hidden AND visible .lnk extensions (case-insensitive).
+        assert_eq!(
+            crate::hook::match_accessible_label(&entries, "Chrome (12345678)").map(|e| e.id.as_str()),
+            Some("12345678-aaaa")
+        );
+        assert_eq!(
+            crate::hook::match_accessible_label(&entries, "chrome (12345678).LNK").map(|e| e.id.as_str()),
+            Some("12345678-aaaa")
+        );
+    }
+
+    #[test]
+    fn test_hook_skips_public_desktop_ambiguous_entry() {
+        let mut cfg = FoldersConfig::default();
+        cfg.folders.insert(
+            "f1".to_string(),
+            Folder {
+                id: "f1".to_string(),
+                name: "Chrome".to_string(),
+                apps: vec![],
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                shortcut_path: Some(r"C:\Users\Test\Desktop\Chrome.lnk".to_string()),
+                shortcut_status: Some("ok".to_string()),
+                icon_type: None,
+                custom_icon_path: None,
+                grid_preview: None,
+                columns: None,
+                layout: None,
+                show_header: None,
+                show_labels: None,
+                show_on_tray: None,
+                sort_by: None,
+            },
+        );
+
+        let entries = crate::hook::build_hook_entries(&cfg, |stem| stem == "chrome");
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].ambiguous_with_public);
+        assert!(crate::hook::match_accessible_label(&entries, "Chrome").is_none());
+        assert!(crate::hook::match_accessible_label(&entries, "Chrome.lnk").is_none());
+    }
+
+    // ------------------------------------------------------------
+    // 9. Safe Delete Tests (temp dirs only)
+    // ------------------------------------------------------------
+    #[test]
+    fn test_safe_delete_refuses_outside_non_lnk_foreign_and_wrong_id() {
+        let base = std::env::temp_dir().join(format!("deskfolder_safedel_{}", Uuid::new_v4()));
+        let desk = base.join("desktop");
+        let outside = base.join("outside");
+        fs::create_dir_all(&desk).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let outside_lnk = outside.join("Work.lnk");
+        fs::write(&outside_lnk, b"outside").unwrap();
+        assert!(crate::shortcut::safe_delete_lnk_in_dir(
+            &desk,
+            &outside_lnk,
+            Some("id-1"),
+            |_| true,
+            |_| Some("id-1".to_string()),
+        )
+        .is_err());
+        assert!(outside_lnk.exists());
+
+        let non_lnk = desk.join("notes.txt");
+        fs::write(&non_lnk, b"txt").unwrap();
+        assert!(crate::shortcut::safe_delete_lnk_in_dir(
+            &desk,
+            &non_lnk,
+            Some("id-1"),
+            |_| true,
+            |_| Some("id-1".to_string()),
+        )
+        .is_err());
+        assert!(non_lnk.exists());
+
+        let foreign_lnk = desk.join("Chrome.lnk");
+        fs::write(&foreign_lnk, b"foreign").unwrap();
+        assert!(crate::shortcut::safe_delete_lnk_in_dir(
+            &desk,
+            &foreign_lnk,
+            Some("id-1"),
+            |_| false,
+            |_| None,
+        )
+        .is_err());
+        assert!(foreign_lnk.exists());
+
+        let other_id_lnk = desk.join("Other.lnk");
+        fs::write(&other_id_lnk, b"other").unwrap();
+        assert!(crate::shortcut::safe_delete_lnk_in_dir(
+            &desk,
+            &other_id_lnk,
+            Some("id-1"),
+            |_| true,
+            |_| Some("id-2".to_string()),
+        )
+        .is_err());
+        assert!(other_id_lnk.exists());
+
+        // Matching owned shortcut IS deleted.
+        let own_lnk = desk.join("Mine.lnk");
+        fs::write(&own_lnk, b"mine").unwrap();
+        assert!(crate::shortcut::safe_delete_lnk_in_dir(
+            &desk,
+            &own_lnk,
+            Some("id-1"),
+            |_| true,
+            |_| Some("id-1".to_string()),
+        )
+        .is_ok());
+        assert!(!own_lnk.exists());
+
+        // Matching legacy DeskFolder_<id>.lnk IS deleted.
+        let legacy_lnk = desk.join("DeskFolder_id-1.lnk");
+        fs::write(&legacy_lnk, b"legacy").unwrap();
+        assert!(crate::shortcut::safe_delete_lnk_in_dir(
+            &desk,
+            &legacy_lnk,
+            Some("id-1"),
+            |_| false,
+            |_| None,
+        )
+        .is_ok());
+        assert!(!legacy_lnk.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    // ------------------------------------------------------------
+    // 10. Icon Cache Retention Tests
+    // ------------------------------------------------------------
+    #[test]
+    fn test_prune_icon_cache_never_deletes_protected_icons() {
+        let dir = std::env::temp_dir().join(format!("deskfolder_iconprune_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let protected_file = dir.join("folder_active_12345678.ico");
+        fs::write(&protected_file, b"ico").unwrap();
+        // Ensure protected file is the oldest by sleeping briefly before creating others.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let p1 = dir.join("icon_old1.png");
+        fs::write(&p1, b"1").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let p2 = dir.join("icon_old2.png");
+        fs::write(&p2, b"2").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let p3 = dir.join("icon_new.png");
+        fs::write(&p3, b"3").unwrap();
+
+        let mut protected = std::collections::HashSet::new();
+        protected.insert("folder_active_12345678.ico".to_string());
+
+        let removed = crate::icons::prune_icon_cache_in_dir(&dir, 2, &protected);
+        assert_eq!(removed, 2);
+        // Protected .ico survived even though it was oldest!
+        assert!(protected_file.exists());
+        assert!(!p1.exists());
+        assert!(!p2.exists());
+        assert!(p3.exists());
+
+        // Even when max_files == 0, protected files are NEVER deleted.
+        let removed2 = crate::icons::prune_icon_cache_in_dir(&dir, 0, &protected);
+        assert_eq!(removed2, 1); // removes p3 only
+        assert!(protected_file.exists());
+        assert!(!p3.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------
+    // 11. Self-Target Guard, Corrupt Preservation, Debounce & Background Arg Tests
+    // ------------------------------------------------------------
+    #[test]
+    fn test_self_target_guard_allows_real_chrome_lnk() {
+        assert!(!crate::shortcut::is_deskfolder_target_or_args(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            "--profile-directory=Default"
+        ));
+        assert!(crate::shortcut::is_deskfolder_target_or_args(
+            r"C:\Users\Test\AppData\Local\Programs\DeskFolder\deskfolder.exe",
+            ""
+        ));
+        assert!(crate::shortcut::is_deskfolder_target_or_args(
+            r"C:\Windows\System32\cmd.exe",
+            r#"--open-folder "12345678""#
+        ));
+        assert!(!crate::state::is_deskfolder_self_target(
+            r"C:\Users\Public\Desktop\Chrome.lnk",
+            None,
+            &["chrome-group-id".to_string()]
+        ));
+        assert!(crate::state::is_deskfolder_self_target(
+            r"C:\Apps\DeskFolder.exe",
+            None,
+            &[]
+        ));
+    }
+
+    #[test]
+    fn test_corrupt_both_config_and_backup_are_preserved() {
+        let dir = std::env::temp_dir().join(format!("deskfolder_bothcorrupt_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("folders.json");
+        let bak_path = dir.join("folders.json.bak");
+        fs::write(&cfg_path, "{corrupt primary").unwrap();
+        fs::write(&bak_path, "{corrupt backup").unwrap();
+
+        let (cfg, warning) = crate::config::load_with_notice_in_paths(&cfg_path, &bak_path);
+        assert!(cfg.folders.is_empty());
+        let warn_msg = warning.expect("must warn user when both files are corrupt");
+        assert!(warn_msg.contains("preserved"));
+
+        let names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(names.iter().any(|n| n.starts_with("folders.json.corrupt.")));
+        assert!(names.iter().any(|n| n.starts_with("folders.json.bak.corrupt.")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_replace_file_safe_keeps_dest_on_missing_src() {
+        let dir = std::env::temp_dir().join(format!("deskfolder_replace_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("folders.json");
+        let missing_src = dir.join("does_not_exist.tmp");
+        fs::write(&dest, "original-data").unwrap();
+
+        assert!(crate::config::replace_file_safe(&missing_src, &dest).is_err());
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "original-data");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_debounce_open_window() {
+        let now = std::time::Instant::now();
+        let window = std::time::Duration::from_millis(450);
+        assert!(!crate::state::should_debounce_open(None, now, window));
+        assert!(crate::state::should_debounce_open(
+            Some(now),
+            now + std::time::Duration::from_millis(100),
+            window
+        ));
+        assert!(!crate::state::should_debounce_open(
+            Some(now),
+            now + std::time::Duration::from_millis(500),
+            window
+        ));
+    }
+
+    #[test]
+    fn test_has_background_arg() {
+        assert!(crate::has_background_arg(&[
+            "deskfolder.exe".to_string(),
+            "--background".to_string()
+        ]));
+        assert!(!crate::has_background_arg(&["deskfolder.exe".to_string()]));
+    }
 }

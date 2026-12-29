@@ -49,6 +49,9 @@ import {
   openExternalUrl,
   getSystemAccent,
   extractIcon,
+  getRecoveryWarning,
+  dismissRecoveryWarning,
+  isLikelySelfShortcut,
 } from "../lib/tauri";
 import GroupEditorModal from "./GroupEditorModal";
 import SettingsModal from "./SettingsModal";
@@ -130,10 +133,19 @@ export const Dashboard: React.FC<DashboardProps> = ({ devMode = false }) => {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [menuOpenFolderId, setMenuOpenFolderId] = useState<string | null>(null);
   const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
+  const [recoveryWarning, setRecoveryWarning] = useState<string | null>(null);
   const [toast, setToast] = useState<{
     type: "success" | "error";
     message: string;
   } | null>(null);
+
+  React.useEffect(() => {
+    getRecoveryWarning()
+      .then((msg) => {
+        if (msg) setRecoveryWarning(msg);
+      })
+      .catch(() => {});
+  }, []);
 
   const toastTimerRef = React.useRef<number | undefined>(undefined);
   React.useEffect(() => {
@@ -484,6 +496,26 @@ export const Dashboard: React.FC<DashboardProps> = ({ devMode = false }) => {
         </div>
       </div>
 
+      {/* Config Recovery Warning Banner */}
+      {recoveryWarning && (
+        <div className="mx-6 mt-2 p-3 rounded-xl bg-amber-500/10 border border-amber-500/35 flex items-start gap-2.5 text-xs text-amber-100 shrink-0">
+          <AlertTriangle size={15} className="text-amber-400 shrink-0 mt-0.5" />
+          <span className="flex-1 min-w-0 leading-relaxed break-words">
+            {recoveryWarning}
+          </span>
+          <button
+            onClick={() => {
+              setRecoveryWarning(null);
+              dismissRecoveryWarning().catch(() => {});
+            }}
+            className="text-amber-300 hover:text-white p-0.5 shrink-0"
+            title="Dismiss warning"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
       {/* ============================================================
           Main Group List Area (Sortable DndContext U5)
           ============================================================ */}
@@ -694,6 +726,7 @@ const GroupCard: React.FC<GroupCardProps> = ({
 }) => {
   const [isDragOver, setIsDragOver] = useState(false);
   const addApp = useFolderStore((s) => s.addApp);
+  const allFolders = useFolderStore((s) => s.folders);
   const is3x3 = folder.gridPreview === "3x3";
   const previewApps = is3x3 ? folder.apps.slice(0, 9) : folder.apps.slice(0, 4);
   const horizontalApps = folder.apps.slice(0, 6);
@@ -711,11 +744,7 @@ const GroupCard: React.FC<GroupCardProps> = ({
       const filePath = (file as any).path || file.name;
       if (!filePath) continue;
 
-      const pathLower = filePath.toLowerCase();
-      if (
-        pathLower.includes("deskfolder.exe") ||
-        (pathLower.endsWith(".lnk") && pathLower.includes(folder.name.toLowerCase()))
-      ) {
+      if (isLikelySelfShortcut(filePath, allFolders)) {
         continue;
       }
 
