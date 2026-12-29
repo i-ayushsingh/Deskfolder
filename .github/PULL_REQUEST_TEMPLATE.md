@@ -12,8 +12,7 @@ Please provide a brief description of the changes introduced by this pull reques
 
 ## How Has This Been Tested?
 
-- [ ] Windows 11
-- [ ] Windows 10
+- [ ] Windows 11 (build 22000+)
 - [ ] Multi-monitor setup
 - [ ] High DPI scaling (125%, 150%, 200%)
 

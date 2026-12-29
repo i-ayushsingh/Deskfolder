@@ -88,6 +88,8 @@ export interface Folder {
 export interface OpenFolderPayload {
   folder: Folder;
   layout: LayoutDimensions;
+  /** Target overlay window label (`overlay-<folder_id>`). */
+  window_label: string;
 }
 
 /** On-disk JSON configuration schema. */
@@ -110,4 +112,6 @@ export type AppMode = "dashboard" | "overlay";
 /** Payload sent to overlay when desktop right-click menu opens */
 export interface OpenMenuPayload {
   folder: Folder;
+  /** Target overlay window label (`overlay-<folder_id>`). */
+  window_label: string;
 }

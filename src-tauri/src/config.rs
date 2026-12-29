@@ -69,13 +69,23 @@ pub fn load(app: &AppHandle) -> Result<FoldersConfig, String> {
 
 /// Parse and migrate a configuration file from a specific path.
 pub fn load_and_migrate_file(path: &Path) -> Result<FoldersConfig, String> {
+    // Import/size caps (defense in depth): reject oversized files before parsing.
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.len() > MAX_IMPORT_BYTES {
+            return Err(format!("config file {:?} exceeds 2 MB cap", path));
+        }
+    }
     let raw = fs::read_to_string(path).map_err(|e| format!("read failed for {:?}: {}", path, e))?;
-    
+    if raw.len() as u64 > MAX_IMPORT_BYTES {
+        return Err(format!("config file {:?} exceeds 2 MB cap", path));
+    }
+
     // First try raw deserialization
     if let Ok(mut cfg) = serde_json::from_str::<FoldersConfig>(&raw) {
         if cfg.version < 2 {
             cfg = migrate_v1_to_v2(cfg);
         }
+        check_config_caps(&cfg)?;
         return Ok(cfg);
     }
 
@@ -87,7 +97,10 @@ pub fn load_and_migrate_file(path: &Path) -> Result<FoldersConfig, String> {
     let folders_val = val.get("folders").cloned().unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
 
     let mut folders = std::collections::HashMap::new();
+    let mut dropped_folders: usize = 0;
+    let mut dropped_apps: usize = 0;
     if let serde_json::Value::Object(map) = folders_val {
+        let total_folders = map.len();
         for (k, v) in map {
             if let Ok(folder) = serde_json::from_value::<Folder>(v.clone()) {
                 folders.insert(k, folder);
@@ -104,11 +117,13 @@ pub fn load_and_migrate_file(path: &Path) -> Result<FoldersConfig, String> {
 
                 let mut apps = Vec::new();
                 if let Some(app_arr) = apps_raw {
+                    let total = app_arr.len();
                     for a in app_arr {
                         if let Ok(app_entry) = serde_json::from_value::<AppEntry>(a.clone()) {
                             apps.push(app_entry);
                         }
                     }
+                    dropped_apps += total.saturating_sub(apps.len());
                 }
 
                 folders.insert(
@@ -133,6 +148,7 @@ pub fn load_and_migrate_file(path: &Path) -> Result<FoldersConfig, String> {
                 );
             }
         }
+        dropped_folders += total_folders.saturating_sub(folders.len());
     }
 
     let mut cfg = FoldersConfig {
@@ -143,6 +159,8 @@ pub fn load_and_migrate_file(path: &Path) -> Result<FoldersConfig, String> {
     if cfg.version < 2 {
         cfg = migrate_v1_to_v2(cfg);
     }
+    eprintln!("[DeskFolder] salvage path: dropped {} folders, {} apps", dropped_folders, dropped_apps);
+    check_config_caps(&cfg)?;
     Ok(cfg)
 }
 
@@ -218,6 +236,23 @@ fn replace_file_safe(src: &Path, dest: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Import/size caps (defense in depth, mirrored in commands::import_config).
+pub const MAX_IMPORT_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_FOLDERS: usize = 100;
+pub const MAX_APPS: usize = 2000;
+
+/// Reject configs exceeding folder/app caps (return Err, never silently truncate).
+pub fn check_config_caps(cfg: &FoldersConfig) -> Result<(), String> {
+    let total_apps: usize = cfg.folders.values().map(|f| f.apps.len()).sum();
+    if cfg.folders.len() > MAX_FOLDERS || total_apps > MAX_APPS {
+        return Err(format!(
+            "config exceeds caps (max {} folders / {} apps)",
+            MAX_FOLDERS, MAX_APPS
+        ));
+    }
+    Ok(())
+}
+
 /// Export configuration to user-specified destination.
 pub fn export_config(_app: &AppHandle, destination_path: &str, cfg: &FoldersConfig) -> Result<(), String> {
     let body = serde_json::to_string_pretty(cfg).map_err(|e| format!("serialize: {}", e))?;
@@ -231,7 +266,13 @@ pub fn import_config(app: &AppHandle, source_path: &str) -> Result<FoldersConfig
     if !path.exists() {
         return Err("Import file does not exist".to_string());
     }
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.len() > MAX_IMPORT_BYTES {
+            return Err("Import file exceeds 2 MB cap".to_string());
+        }
+    }
     let cfg = load_and_migrate_file(path)?;
+    check_config_caps(&cfg)?;
     save(app, &cfg)?;
     Ok(cfg)
 }

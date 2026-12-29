@@ -76,6 +76,7 @@ export const AddAppDialog: React.FC<AddAppDialogProps> = ({
 
   const nameRef = useRef<HTMLInputElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const validateGenRef = useRef(0);
 
   const loadInstalled = useCallback(async (forceRefresh = false) => {
     setLoadingInstalled(true);
@@ -131,18 +132,21 @@ export const AddAppDialog: React.FC<AddAppDialogProps> = ({
     return () => window.removeEventListener("keydown", onKey);
   }, [open, onCancel]);
 
-  // Auto-validate path and auto-extract real app icon
+  // Auto-validate path and auto-extract real app icon (stale responses ignored via generation counter)
   useEffect(() => {
     if (!open || !path.trim()) {
       setPathValid(null);
       return;
     }
+    const gen = ++validateGenRef.current;
     const t = setTimeout(async () => {
       const valid = await validateApp(path.trim());
+      if (gen !== validateGenRef.current) return;
       setPathValid(valid);
       if (valid) {
         setExtracting(true);
         const extracted = await extractIcon(path.trim());
+        if (gen !== validateGenRef.current) return;
         setExtracting(false);
         if (extracted) {
           setIcon(extracted);
@@ -522,7 +526,9 @@ export const AddAppDialog: React.FC<AddAppDialogProps> = ({
                         {searchQuery ? "No matching applications found" : "No applications found"}
                       </span>
                       <span className="text-[11px] text-neutral-500">
-                        You can click "Rescan" or switch to "Custom / Browse" to pick any .exe directly
+                        {searchQuery
+                          ? 'Try a different search or switch to "Custom / Browse" to pick any .exe directly'
+                          : "Store/UWP apps aren't enumerated in v0.2.0 — add manually via .exe picker in \"Custom / Browse\""}
                       </span>
                     </div>
                   ) : (

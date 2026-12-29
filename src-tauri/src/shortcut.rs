@@ -22,12 +22,32 @@ pub fn sanitize_name(name: &str) -> String {
             _ => c,
         })
         .collect();
-    let trimmed = cleaned.trim();
+    // Strip trailing dots/spaces (Windows trims them; avoids phantom collisions).
+    let mut trimmed = cleaned.trim().trim_end_matches(['.', ' ']).trim().to_string();
+    if trimmed.is_empty() {
+        return "Folder".to_string();
+    }
+    // Windows reserved device names (any case, incl. with extension): map by suffixing.
+    let base = trimmed.split('.').next().unwrap_or(&trimmed).to_ascii_uppercase();
+    let reserved = matches!(
+        base.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    );
+    if reserved {
+        trimmed.push('_');
+    }
     if trimmed.is_empty() {
         "Folder".to_string()
     } else {
-        trimmed.to_string()
+        trimmed
     }
+}
+
+/// First-8-chars of a folder id for collision suffixes.
+fn id_prefix(id: &str) -> String {
+    id.chars().take(8).collect()
 }
 
 /// Resolve the user's Desktop directory.
@@ -53,10 +73,41 @@ pub fn desktop_dir(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 /// Get the desktop shortcut path for a folder based on its name.
+/// Name-keyed; on collision with a DIFFERENT folder id, suffix ` (<id-prefix>)`.
 pub fn shortcut_path_for_folder(app: &AppHandle, folder: &Folder) -> Result<PathBuf, String> {
+    shortcut_path_for_folder_id(app, &folder.name, &folder.id)
+}
+
+/// Collision-aware path: base `<name>.lnk`, or `<name> (<id-prefix>).lnk`
+/// when a same-name .lnk for a different id already exists.
+pub fn shortcut_path_for_folder_id(app: &AppHandle, name: &str, id: &str) -> Result<PathBuf, String> {
     let desk = desktop_dir(app)?;
-    let clean_name = sanitize_name(&folder.name);
-    Ok(desk.join(format!("{}.lnk", clean_name)))
+    let clean_name = sanitize_name(name);
+    let base = desk.join(format!("{}.lnk", clean_name));
+    if !base.exists() {
+        return Ok(base);
+    }
+    // Existing file is ours (same id) → reuse.
+    if let Some(existing_id) = read_shortcut_folder_id(&base) {
+        if existing_id == id {
+            return Ok(base);
+        }
+    } else if !is_deskfolder_owned(&base) {
+        // Foreign .lnk with same name — never clobber, use suffixed name.
+        return Ok(desk.join(format!("{} ({}).lnk", clean_name, id_prefix(id))));
+    } else {
+        // Owned but unreadable id → treat as collision to be safe.
+        // If description matches but args unreadable, still suffix unless filename already has our suffix.
+        if base.to_string_lossy().contains(&id_prefix(id)) {
+            return Ok(base);
+        }
+    }
+    // Same name, different id → suffixed.
+    // If base already is our suffixed path, keep it.
+    let suffixed = desk.join(format!("{} ({}).lnk", clean_name, id_prefix(id)));
+    // If suffixed exists and belongs to us, reuse; else still return suffixed
+    // (first-8 of UUID is effectively unique per folder).
+    Ok(suffixed)
 }
 
 /// Legacy filename helper for backward cleanup.
@@ -69,24 +120,195 @@ pub fn legacy_shortcut_path(app: &AppHandle, folder_id: &str) -> Result<PathBuf,
     Ok(desk.join(format!("DeskFolder_{}.lnk", safe_id)))
 }
 
+/// --- Safety helpers: constrained delete + ownership verify ---
+
+#[cfg(windows)]
+struct ComApt {
+    initialized: bool,
+}
+
+#[cfg(windows)]
+impl ComApt {
+    fn new() -> Self {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        Self { initialized }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComApt {
+    fn drop(&mut self) {
+        if self.initialized {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+/// Read (args, description) from a .lnk via COM. None on failure / non-Windows.
+fn read_lnk_meta(path: &Path) -> Option<(String, String)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::{Interface, PCWSTR};
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CLSCTX_INPROC_SERVER, IPersistFile, STGM_READ,
+        };
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+        let _guard = ComApt::new();
+        unsafe {
+            let link: IShellLinkW =
+                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+            let persist: IPersistFile = link.cast().ok()?;
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            persist.Load(PCWSTR::from_raw(wide.as_ptr()), STGM_READ).ok()?;
+            let mut args_buf = [0u16; 1024];
+            let mut desc_buf = [0u16; 1024];
+            let _ = link.GetArguments(&mut args_buf);
+            let _ = link.GetDescription(&mut desc_buf);
+            let args = String::from_utf16_lossy(&args_buf)
+                .trim_matches(char::from(0))
+                .trim()
+                .to_string();
+            let descr = String::from_utf16_lossy(&desc_buf)
+                .trim_matches(char::from(0))
+                .trim()
+                .to_string();
+            Some((args, descr))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Extract folder id from `--open-folder "<id>"` args.
+fn parse_id_from_lnk_args(args: &str) -> Option<String> {
+    // Reuse canonical parser from lib.rs logic (both `--open-folder id` and `--open-folder=id`).
+    let argv: Vec<String> = args.split_whitespace().map(|s| s.to_string()).collect();
+    // Fast path: quoted id
+    if let Some(start) = args.find("--open-folder") {
+        let rest = args[start + "--open-folder".len()..].trim().trim_start_matches('=').trim();
+        let id = rest.trim_matches('"').split_whitespace().next().unwrap_or("").trim_matches('"');
+        if !id.is_empty() {
+            return Some(id.to_string());
+        }
+    }
+    let _ = argv;
+    None
+}
+
+/// Folder id this .lnk points to (if any).
+pub fn read_shortcut_folder_id(path: &Path) -> Option<String> {
+    let (args, _) = read_lnk_meta(path)?;
+    parse_id_from_lnk_args(&args)
+}
+
+/// True if this .lnk is DeskFolder-owned (args OR description prefix).
+fn is_deskfolder_owned(path: &Path) -> bool {
+    match read_lnk_meta(path) {
+        Some((args, descr)) => {
+            args.contains("--open-folder") || descr.starts_with("DeskFolder:")
+        }
+        None => false,
+    }
+}
+
+/// Ensure `candidate` is inside `desktop` and has `.lnk` extension.
+fn check_inside_desktop(desktop: &Path, candidate: &Path) -> Result<PathBuf, String> {
+    if candidate.extension().and_then(|e| e.to_str()).map(|s| s.eq_ignore_ascii_case("lnk")).unwrap_or(false) != true {
+        return Err(format!("refusing delete: not a .lnk file: {:?}", candidate));
+    }
+    // Canonicalize when possible for strict containment; fall back to absolute compare.
+    let abs_cand = candidate.canonicalize().unwrap_or_else(|_| candidate.to_path_buf());
+    let abs_desk = desktop.canonicalize().unwrap_or_else(|_| desktop.to_path_buf());
+    if abs_cand.starts_with(&abs_desk) {
+        return Ok(abs_cand);
+    }
+    // Non-canonical fallback: parent must equal desktop (no subdirs, no traversal).
+    if let Some(parent) = candidate.parent() {
+        let p_abs = parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf());
+        if p_abs == abs_desk {
+            return Ok(abs_cand);
+        }
+    }
+    Err(format!("refusing delete outside desktop dir: {:?}", candidate))
+}
+
+fn notify_delete(path: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_DELETE, SHCNF_PATHW};
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        unsafe {
+            SHChangeNotify(SHCNE_DELETE, SHCNF_PATHW, Some(wide.as_ptr() as *const _), None);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+}
+
+/// Delete only if inside desktop + `.lnk` + DeskFolder-owned (+ optional id match).
+/// Never trust stored paths blindly. Returns Err and refuses otherwise.
+fn safe_delete_lnk(app: &AppHandle, candidate: &Path, expected_id: Option<&str>) -> Result<(), String> {
+    let desk = desktop_dir(app)?;
+    let abs = check_inside_desktop(&desk, candidate)?;
+    if !candidate.exists() && !abs.exists() {
+        return Ok(());
+    }
+    // Legacy DeskFolder_<id>.lnk: filename itself encodes ownership.
+    let is_legacy_match = match expected_id {
+        Some(id) => {
+            if let Ok(legacy) = legacy_shortcut_path(app, id) {
+                legacy.file_name() == candidate.file_name()
+            } else {
+                false
+            }
+        }
+        None => false,
+    };
+    let owned = is_deskfolder_owned(candidate) || is_legacy_match;
+    if !owned {
+        eprintln!("[DeskFolder] refusing delete: not DeskFolder-owned: {:?}", candidate);
+        return Err(format!("refusing delete: not DeskFolder-owned: {:?}", candidate));
+    }
+    if let Some(id) = expected_id {
+        if let Some(found) = read_shortcut_folder_id(candidate) {
+            if found != id && !is_legacy_match {
+                eprintln!("[DeskFolder] refusing delete: id mismatch (found {}, want {}): {:?}", found, id, candidate);
+                return Err(format!("refusing delete: shortcut belongs to different folder: {:?}", candidate));
+            }
+        }
+    }
+    std::fs::remove_file(candidate).map_err(|e| format!("remove {:?}: {}", candidate, e))?;
+    notify_delete(candidate);
+    Ok(())
+}
+
 /// Create or update a desktop shortcut for a folder with custom/grid icon.
 pub fn create_or_update(app: &AppHandle, folder: &Folder) -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {}", e))?;
     let lnk_path = shortcut_path_for_folder(app, folder)?;
     let clean_name = sanitize_name(&folder.name);
 
-    // Clean up old shortcut if name changed
+    // Clean up old shortcut if name changed (constrained + ownership-verified).
     if let Some(old_path) = &folder.shortcut_path {
         let old_p = Path::new(old_path);
         if old_p.exists() && old_p != lnk_path {
-            let _ = std::fs::remove_file(old_p);
+            let _ = safe_delete_lnk(app, old_p, Some(&folder.id));
         }
     }
 
     // Clean up legacy DeskFolder_<id>.lnk if it exists
     if let Ok(legacy_p) = legacy_shortcut_path(app, &folder.id) {
         if legacy_p.exists() && legacy_p != lnk_path {
-            let _ = std::fs::remove_file(&legacy_p);
+            let _ = safe_delete_lnk(app, &legacy_p, Some(&folder.id));
         }
     }
 
@@ -124,65 +346,58 @@ pub fn create_or_update(app: &AppHandle, folder: &Folder) -> Result<PathBuf, Str
 }
 
 /// Remove the desktop shortcut associated with a folder.
+/// Never trusts stored `shortcut_path`: every delete is desktop-constrained
+/// and DeskFolder-ownership verified.
 pub fn remove(app: &AppHandle, folder: &Folder) -> Result<(), String> {
-    // Try stored path first
-    if let Some(stored_path) = &folder.shortcut_path {
-        let p = Path::new(stored_path);
-        if p.exists() {
-            let _ = std::fs::remove_file(p);
-            #[cfg(windows)]
-            {
-                use std::os::windows::ffi::OsStrExt;
-                use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_DELETE, SHCNF_PATHW};
-                let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
-                unsafe {
-                    SHChangeNotify(
-                        SHCNE_DELETE,
-                        SHCNF_PATHW,
-                        Some(wide.as_ptr() as *const _),
-                        None,
-                    );
-                }
-            }
-        }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    // Stored path is only a hint — still verified inside safe_delete_lnk.
+    if let Some(stored) = &folder.shortcut_path {
+        candidates.push(PathBuf::from(stored));
     }
-
-    // Also check current name-based path
-    if let Ok(lnk_path) = shortcut_path_for_folder(app, folder) {
-        if lnk_path.exists() {
-            let _ = std::fs::remove_file(&lnk_path);
-            #[cfg(windows)]
-            {
-                use std::os::windows::ffi::OsStrExt;
-                use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_DELETE, SHCNF_PATHW};
-                let wide: Vec<u16> = lnk_path.as_os_str().encode_wide().chain(Some(0)).collect();
-                unsafe {
-                    SHChangeNotify(
-                        SHCNE_DELETE,
-                        SHCNF_PATHW,
-                        Some(wide.as_ptr() as *const _),
-                        None,
-                    );
-                }
-            }
-        }
+    // Current name-based paths (base + suffixed).
+    if let Ok(desk) = desktop_dir(app) {
+        let clean = sanitize_name(&folder.name);
+        candidates.push(desk.join(format!("{}.lnk", clean)));
+        candidates.push(desk.join(format!("{} ({}).lnk", clean, id_prefix(&folder.id))));
     }
-
-    // Also check legacy ID-based path
     if let Ok(legacy_p) = legacy_shortcut_path(app, &folder.id) {
-        if legacy_p.exists() {
-            let _ = std::fs::remove_file(&legacy_p);
+        candidates.push(legacy_p);
+    }
+    // Dedupe.
+    candidates.sort();
+    candidates.dedup();
+    for cand in candidates {
+        if cand.exists() {
+            // Refusals are logged inside; missing/other-id files are skipped, not fatal.
+            let _ = safe_delete_lnk(app, &cand, Some(&folder.id));
         }
     }
-
     Ok(())
 }
 
-/// Helper remove by ID (looks up in config or removes legacy).
+/// Helper remove by ID: scans desktop for .lnk files pointing at `folder_id`
+/// plus the legacy path. Constrained + ownership-verified; never touches foreign files.
 pub fn remove_by_id(app: &AppHandle, folder_id: &str) -> Result<(), String> {
+    // Legacy path first.
     if let Ok(legacy_p) = legacy_shortcut_path(app, folder_id) {
         if legacy_p.exists() {
-            let _ = std::fs::remove_file(&legacy_p);
+            let _ = safe_delete_lnk(app, &legacy_p, Some(folder_id));
+        }
+    }
+    // Scan desktop for matching --open-folder id.
+    if let Ok(desk) = desktop_dir(app) {
+        if let Ok(entries) = std::fs::read_dir(&desk) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()).map(|s| s.eq_ignore_ascii_case("lnk")).unwrap_or(false) != true {
+                    continue;
+                }
+                if let Some(found) = read_shortcut_folder_id(&p) {
+                    if found == folder_id {
+                        let _ = safe_delete_lnk(app, &p, Some(folder_id));
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -201,8 +416,18 @@ pub fn exists(app: &AppHandle, folder: &Folder) -> bool {
         }
     }
     if let Ok(path) = shortcut_path_for_folder(app, folder) {
-        path.exists()
+        if path.exists() {
+            return true;
+        }
     } else {
-        false
+        return false;
     }
+    // Also check suffixed variant explicitly (collision case where base belongs to sibling).
+    if let Ok(desk) = desktop_dir(app) {
+        let clean = sanitize_name(&folder.name);
+        if desk.join(format!("{} ({}).lnk", clean, id_prefix(&folder.id))).exists() {
+            return true;
+        }
+    }
+    false
 }

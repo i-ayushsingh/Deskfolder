@@ -2,7 +2,7 @@
 // DeskFolder — AppIcon Renderer
 // ============================================================
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { AlertTriangle } from "lucide-react";
 import { parseIcon } from "../lib/icons";
 import clsx from "clsx";
@@ -28,6 +28,11 @@ export const AppIcon: React.FC<AppIconProps> = ({
   className,
 }) => {
   const [imgError, setImgError] = useState(false);
+  // A failed load must not stick once the icon source changes (e.g. after
+  // re-extract or when the tile is reused for another app).
+  useEffect(() => {
+    setImgError(false);
+  }, [value]);
   const render = parseIcon(value);
 
   const containerStyle: React.CSSProperties = {
@@ -76,7 +81,7 @@ export const AppIcon: React.FC<AppIconProps> = ({
         <img
           src="/logo.png"
           alt=""
-          className="w-full h-full object-contain p-1 opacity-80 pointer-events-none"
+          className="w-full h-full object-contain p-1 opacity-80 pointer-events-none rounded-[inherit]"
           draggable={false}
         />
       )}

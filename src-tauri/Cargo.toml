@@ -1,6 +1,6 @@
 [package]
 name = "deskfolder"
-version = "0.1.0"
+version = "0.2.0"
 description = "Mobile-style app folders for the Windows desktop"
 authors = ["Ayush Singh <https://github.com/i-ayushsingh>"]
 homepage = "https://github.com/i-ayushsingh/Deskfolder"
@@ -17,6 +17,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [build-dependencies]
 tauri-build = { version = "2.6.3", features = [] }
 
+# URL opening uses windows-rs ShellExecuteW allowlist (commands.rs) — no `open` crate needed.
+# Window transparency uses window-vibrancy (acrylic-style CSS fallback, not native DWM).
 [dependencies]
 tauri = { version = "2.11.5", features = ["tray-icon", "image-png", "image-ico", "protocol-asset"] }
 tauri-plugin-single-instance = "2.0.1"

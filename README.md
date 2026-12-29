@@ -8,7 +8,7 @@
 
 [![Release](https://img.shields.io/github/v/release/i-ayushsingh/Deskfolder?include_prereleases&style=flat-square&color=38bdf8)](https://github.com/i-ayushsingh/Deskfolder/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg?style=flat-square)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-blue?style=flat-square&logo=windows)](https://github.com/i-ayushsingh/Deskfolder)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2011-blue?style=flat-square&logo=windows)](https://github.com/i-ayushsingh/Deskfolder)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-orange?style=flat-square&logo=tauri)](https://tauri.app/)
 [![Rust](https://img.shields.io/badge/Rust-1.77%2B-brown?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![React](https://img.shields.io/badge/React-18-cyan?style=flat-square&logo=react)](https://react.dev/)
@@ -37,7 +37,7 @@ Windows desktop folders are clunky — double-clicking one rips open a full-scre
 
 - 📱 **Mobile-Style Desktop Popovers**: Click any group icon on your desktop to trigger a lightweight floating popover right at your cursor position.
 - ⚡ **Instant Single-Click Launch**: Launch apps directly with zero delay and detached process execution.
-- 🎨 **Windows 11 Native Fluent Dark Theme**: Genuine DWM acrylic blur, native drop shadows, and clean rounded geometry.
+- 🎨 **Windows 11 Native Fluent Dark Theme**: Acrylic-style (CSS) blur, native drop shadows, and clean rounded geometry.
 - 🔍 **In-Popover Live Search**: Real-time search in large folder popovers ($\ge 5$ apps) for immediate keyboard navigation.
 - 🖼️ **High-Res Win32 Icon Extractor**: Automatic 32-bit icon extraction for `.exe` and `.lnk` files with crisp high-DPI scaling.
 - 🔄 **Smart Sorting Modes**:
@@ -55,7 +55,7 @@ Windows desktop folders are clunky — double-clicking one rips open a full-scre
   - **JSON Backup Export & Import**: Backup your entire configuration to JSON and restore in one click.
   - **Windows 11 Toast Notifications**: Clean bottom-right toast notifications for feedback.
 - 🛡️ **Robust Persistence & Safety**:
-  - Deterministic ID-keyed shortcuts prevent broken links and naming collisions.
+  - Name-keyed shortcuts with collision suffix prevent broken links and naming collisions.
   - Atomic file swaps with `.bak` recovery safeguard against crashes or power loss.
   - Global Error Boundary protects against UI exceptions with user-friendly recovery.
 
@@ -67,7 +67,7 @@ DeskFolder provides four intuitive methods to populate your folders:
 
 | Method | Description |
 |---|---|
-| 🔍 **Installed Apps Scanner** | Automatically scans your Windows Start Menu (%ProgramData% and %LocalAppData%) and caches all apps with real icons. Includes a search-as-you-type picker and a 1-click **Rescan** button. |
+| 🔍 **Installed Apps Scanner** | Automatically scans your Windows Start Menu (%ProgramData% and %APPDATA%) and caches all apps with real icons. Includes a search-as-you-type picker and a 1-click **Rescan** button. |
 | 🗂️ **Drag & Drop from Explorer** | Drag `.exe` or `.lnk` shortcuts directly from Windows File Explorer onto the Add Dialog, Group Card, or Popover for instant addition. |
 | 📋 **Paste from Clipboard** | Copy any executable path and click **Paste Path** or hit `Ctrl+V` — DeskFolder automatically derives the application name and extracts its high-res icon. |
 | 🔁 **Copy from Another Folder** | Duplicate existing apps across different folders with a single click without searching or browsing again. |
@@ -105,7 +105,7 @@ graph TD
 ### Download Pre-built Installer
 Download the latest **NSIS Setup Installer (`.exe`)** or **MSI Package** from [GitHub Releases](https://github.com/i-ayushsingh/Deskfolder/releases).
 
-1. Run `DeskFolder_0.1.0_x64-setup.exe` to install.
+1. Run `DeskFolder_0.2.0_x64-setup.exe` to install.
 2. Launch **DeskFolder** from your Start Menu or Desktop.
 3. Click **"+" (Add New Group)** to create your first desktop folder.
 4. Add your favorite apps via Start Menu search, drag-and-drop, or clipboard paste.
@@ -119,7 +119,11 @@ Download the latest **NSIS Setup Installer (`.exe`)** or **MSI Package** from [G
 1. **Rust** (stable 1.77.2+): [rustup.rs](https://rustup.rs/)
 2. **Node.js** (20+ LTS): [nodejs.org](https://nodejs.org/)
 3. **Microsoft C++ Build Tools** (Visual Studio Installer with "Desktop development with C++")
-4. **WebView2 Runtime** (Preinstalled on Windows 10/11)
+4. **WebView2 Runtime** (Preinstalled on Windows 11)
+
+> **Requires Windows 11 build 22000+** (21H2 or later).
+> Installers are **unsigned** — expect a Windows SmartScreen prompt ("More info" → "Run anyway"); verify downloads against `SHA256SUMS.txt` on the release page.
+> Microsoft Store / UWP apps are not yet enumerated (Win32 apps only).
 
 ### Steps
 
@@ -144,8 +148,8 @@ npm run tauri:build
 ```
 
 Installer packages are generated under `src-tauri/target/release/bundle/`:
-- `nsis/DeskFolder_0.1.0_x64-setup.exe` — Branded NSIS installer with uninstaller
-- `msi/DeskFolder_0.1.0_x64_en-US.msi` — Windows MSI installer
+- `nsis/DeskFolder_0.2.0_x64-setup.exe` — Branded NSIS installer with uninstaller
+- `msi/DeskFolder_0.2.0_x64_en-US.msi` — Windows MSI installer
 
 ---
 

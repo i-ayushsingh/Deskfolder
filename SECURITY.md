@@ -4,7 +4,19 @@
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.1.x   | :white_check_mark: |
+| 0.2.x   | :white_check_mark: |
+| 0.1.x   | :x:                |
+
+## Supported OS
+
+| OS                        | Supported          |
+| ------------------------- | ------------------ |
+| Windows 11 build 22000+   | :white_check_mark: |
+| Windows 10 and older      | :x:                |
+
+## Updates
+
+No auto-updater ships in 0.2.0. Check [GitHub Releases](https://github.com/i-ayushsingh/Deskfolder/releases) manually for security fixes; installers are unsigned — verify against `SHA256SUMS.txt`.
 
 ## Reporting a Vulnerability
 

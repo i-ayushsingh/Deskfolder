@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Tag name for the release (e.g. v0.1.0)'
+        description: 'Tag name for the release (e.g. v0.2.0)'
         required: false
-        default: 'v0.1.0'
+        default: 'v0.2.0'
 
 jobs:
   release:
@@ -49,6 +49,11 @@ jobs:
       - name: Build frontend
         run: npm run build
 
+      - name: Run Rust tests
+        run: |
+          cd src-tauri
+          cargo test
+
       - name: Determine tag name
         id: tag_info
         shell: bash
@@ -58,7 +63,7 @@ jobs:
           elif [ -n "${{ github.event.inputs.tag_name }}" ]; then
             echo "tag=${{ github.event.inputs.tag_name }}" >> $GITHUB_OUTPUT
           else
-            echo "tag=v0.1.0" >> $GITHUB_OUTPUT
+            echo "tag=v0.2.0" >> $GITHUB_OUTPUT
           fi
 
       - name: Build and Release Tauri app
@@ -76,15 +81,41 @@ jobs:
             ### ✨ Highlights
             - 🚀 **Mobile-Style Popovers**: Smooth, floating acrylic app groups on your desktop.
             - ⚡ **Instant Launching**: Single-click to launch any application directly.
-            - 🎨 **Windows 11 Native Fluent Dark Theme**: Real DWM acrylic blur & native drop shadows.
+            - 🎨 **Windows 11 Fluent Dark Theme**: Acrylic-style CSS blur, native drop shadows & rounded geometry.
             - 🔍 **Instant Search & Filter**: Real-time filtering in both popovers and group editor.
             - 📂 **Multi-Source Add**: Add from Start Menu scan, Explorer drag & drop, clipboard paste, or group-to-group copy.
             - 🖼️ **Real High-Res Icons**: Automatic Win32 32-bit icon extraction and high-DPI scaling.
             - 📦 **Atomic Persistence & Backup**: Export / import JSON backups with 1-click recovery.
+
+            ### 🖥️ Requirements
+            - **Windows 11 build 22000+** (21H2 or later). Older builds show a warning; support is best-effort.
+            - Microsoft Store / UWP apps are not yet enumerated — Win32 apps only.
+
+            ### ⚠️ SmartScreen & Integrity
+            Installers are **unsigned** — expect a Windows SmartScreen prompt ("More info" → "Run anyway").
+            Verify downloads against `SHA256SUMS.txt` before running:
+            ```powershell
+            Get-FileHash DeskFolder_*_x64-setup.exe -Algorithm SHA256
+            # compare with the matching line in SHA256SUMS.txt
+            ```
+            No auto-updater in 0.2.0 — check this page for new releases.
             
             ### 📥 Download Installer
             - **NSIS Setup Installer**: `DeskFolder_..._x64-setup.exe` (Recommended - includes auto-uninstaller with app logo)
             - **MSI Windows Installer**: `DeskFolder_..._x64_en-US.msi`
           releaseDraft: false
+          # Keep prerelease:true for 0.x — set to false for 1.0.0.
           prerelease: true
           args: ${{ matrix.args }}
+
+      - name: Generate SHA256 checksums
+        shell: pwsh
+        run: |
+          Get-ChildItem -Path src-tauri/target/release/bundle -Recurse -Include *-setup.exe, *.msi | ForEach-Object { Get-FileHash $_.FullName -Algorithm SHA256 } | ForEach-Object { "$($_.Hash.ToLower())  $($_.Path | Split-Path -Leaf)" } | Out-File -FilePath SHA256SUMS.txt -Encoding ascii
+          Get-Content SHA256SUMS.txt
+
+      - name: Upload checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUMS
+          path: SHA256SUMS.txt

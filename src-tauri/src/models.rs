@@ -111,11 +111,17 @@ impl Default for FoldersConfig {
 pub struct OpenFolderPayload {
     pub folder: Folder,
     pub layout: crate::monitor::LayoutDimensions,
+    /// Target overlay window label (`overlay-<folder_id>`). Each overlay
+    /// window only renders payloads addressed to its own label so multiple
+    /// folders can stay open at once.
+    pub window_label: String,
 }
 
 /// Payload sent to frontend when opening the desktop right-click menu.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OpenMenuPayload {
     pub folder: Folder,
+    /// Target overlay window label (see above).
+    pub window_label: String,
 }
 

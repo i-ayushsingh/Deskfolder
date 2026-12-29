@@ -32,6 +32,7 @@ import {
   Search,
 } from "lucide-react";
 import clsx from "clsx";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { useFolderStore } from "../lib/store";
 import {
   closeOverlay,
@@ -44,6 +45,8 @@ import {
   extractIcon,
   revealInExplorer,
   showDashboard,
+  onOpenOverlayFolder,
+  onOpenDesktopContextMenu,
 } from "../lib/tauri";
 import type { AppEntry, Folder } from "../lib/types";
 import AppIcon from "./AppIcon";
@@ -55,10 +58,65 @@ interface OverlayProps {
 export const Overlay: React.FC<OverlayProps> = ({ devBackdrop = false }) => {
   const activeOverlayFolder = useFolderStore((s) => s.activeOverlayFolder);
   const desktopContextMenuFolder = useFolderStore((s) => s.desktopContextMenuFolder);
+  const folders = useFolderStore((s) => s.folders);
   const reorderApps = useFolderStore((s) => s.reorderApps);
   const removeApp = useFolderStore((s) => s.removeApp);
   const addApp = useFolderStore((s) => s.addApp);
   const deleteFolder = useFolderStore((s) => s.deleteFolder);
+
+  // This window's label (`overlay-<folder_id>`). Each overlay window only
+  // renders payloads addressed to its own label so several folders can stay
+  // open at once. Null outside Tauri (dev mock) = accept everything.
+  const [myLabel] = useState<string | null>(() => {
+    try {
+      return getCurrentWebviewWindow().label;
+    } catch {
+      return null;
+    }
+  });
+  // This window's own view (set by this window's open events only).
+  const [localView, setLocalView] = useState<{
+    kind: "folder" | "menu";
+    id: string;
+  } | null>(null);
+  // Last payload snapshot for this window (used if the folder is deleted or
+  // the store hasn't caught up yet).
+  const snapshotRef = useRef<Folder | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    let unsubs: (() => void)[] = [];
+    (async () => {
+      try {
+        const [u1, u2] = await Promise.all([
+          onOpenOverlayFolder((payload) => {
+            if (cancelled) return;
+            if (myLabel && payload.window_label && payload.window_label !== myLabel) return;
+            snapshotRef.current = payload.folder;
+            setLocalView({ kind: "folder", id: payload.folder.id });
+          }),
+          onOpenDesktopContextMenu((payload) => {
+            if (cancelled) return;
+            if (myLabel && payload.window_label && payload.window_label !== myLabel) return;
+            snapshotRef.current = payload.folder;
+            setLocalView({ kind: "menu", id: payload.folder.id });
+          }),
+        ]);
+        if (cancelled) {
+          u1();
+          u2();
+          return;
+        }
+        unsubs = [u1, u2];
+      } catch {
+        // Dev mock: no Tauri events outside the app shell.
+      }
+    })();
+    return () => {
+      cancelled = true;
+      unsubs.forEach((u) => u());
+    };
+  }, [myLabel]);
 
   const [open, setOpen] = useState(false);
   const [isLocked, setIsLocked] = useState(false);
@@ -77,8 +135,14 @@ export const Overlay: React.FC<OverlayProps> = ({ devBackdrop = false }) => {
   const lastWindowDragTimeRef = useRef<number>(0);
   const openTimeRef = useRef<number>(0);
 
-  const isDesktopMenu = Boolean(desktopContextMenuFolder);
-  const folder: Folder | null = desktopContextMenuFolder || activeOverlayFolder;
+  // Per-window view wins: live store entry by this window's folder id,
+  // else this window's last payload snapshot, else legacy globals.
+  const liveFolder = localView ? folders[localView.id] : undefined;
+  const isDesktopMenu = localView
+    ? localView.kind === "menu"
+    : Boolean(desktopContextMenuFolder);
+  const folder: Folder | null =
+    liveFolder ?? snapshotRef.current ?? desktopContextMenuFolder ?? activeOverlayFolder;
 
   const cols = folder?.columns ?? 4;
   const showHeader = folder?.showHeader ?? true;
@@ -520,6 +584,28 @@ export const Overlay: React.FC<OverlayProps> = ({ devBackdrop = false }) => {
                             gridTemplateColumns: `repeat(${cols}, ${ICON_W}px)`,
                             gap: `${GAP}px`,
                           }}
+                          onKeyDown={(e) => {
+                            if (
+                              e.key !== "ArrowRight" &&
+                              e.key !== "ArrowLeft" &&
+                              e.key !== "ArrowDown" &&
+                              e.key !== "ArrowUp"
+                            ) {
+                              return;
+                            }
+                            const tiles = Array.from(
+                              document.querySelectorAll<HTMLElement>("[data-tile-id]")
+                            );
+                            const idx = tiles.indexOf(document.activeElement as HTMLElement);
+                            if (idx < 0) return;
+                            e.preventDefault();
+                            let next = idx;
+                            if (e.key === "ArrowRight") next = Math.min(tiles.length - 1, idx + 1);
+                            else if (e.key === "ArrowLeft") next = Math.max(0, idx - 1);
+                            else if (e.key === "ArrowDown") next = Math.min(tiles.length - 1, idx + cols);
+                            else if (e.key === "ArrowUp") next = Math.max(0, idx - cols);
+                            tiles[next]?.focus();
+                          }}
                         >
                           {displayApps.map((app) => (
                             <SortableAppTile
@@ -694,6 +780,10 @@ const SortableAppTile: React.FC<SortableAppTileProps> = ({
       {...attributes}
       {...listeners}
       onContextMenu={onContextMenu}
+      tabIndex={0}
+      role="button"
+      aria-label={app.name}
+      data-tile-id={app.id}
       className={clsx(
         "flex flex-col items-center justify-center gap-1 select-none outline-none no-drag cursor-default",
         "rounded-[12px] p-0.5 transition-colors duration-100",

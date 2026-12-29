@@ -37,8 +37,8 @@ body:
     id: environment
     attributes:
       label: Environment Info
-      description: Windows version, DeskFolder version (e.g. Windows 11 23H2, DeskFolder v0.1.0-beta)
-      placeholder: Windows 11 Build 22631, DeskFolder v0.1.0
+      description: Windows 11 build 22000+ and DeskFolder version (e.g. Windows 11 23H2 build 22631, DeskFolder v0.2.0). Reports below build 22000 are out of scope.
+      placeholder: Windows 11 Build 22631, DeskFolder v0.2.0
     validations:
       required: true
   - type: textarea

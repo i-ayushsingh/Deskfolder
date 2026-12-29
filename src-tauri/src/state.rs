@@ -13,7 +13,7 @@ use crate::models::{AppEntry, Folder, FoldersConfig, OpenFolderPayload, OpenMenu
 use crate::monitor;
 use crate::shortcut;
 use serde::Deserialize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
 use uuid::Uuid;
@@ -27,10 +27,48 @@ pub struct AppEntryPatch {
     pub icon: Option<String>,
 }
 
+/// Shared self-target guard: true when `path` is the DeskFolder executable
+/// (file-name compare, not substring) or `arguments` contain `--open-folder`
+/// referencing one of the managed folder ids.
+pub(crate) fn is_deskfolder_self_target(
+    path: &str,
+    arguments: Option<&str>,
+    managed_ids: &[String],
+) -> bool {
+    let file_is_self = std::path::Path::new(path.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|n| n.eq_ignore_ascii_case("deskfolder.exe"))
+        .unwrap_or(false);
+    if file_is_self {
+        return true;
+    }
+    if let Some(args) = arguments {
+        if args.contains("--open-folder") {
+            if managed_ids.is_empty() {
+                return true;
+            }
+            return managed_ids.iter().any(|id| args.contains(id));
+        }
+    }
+    false
+}
+
+/// A folder-open request waiting for its overlay window's WebView to boot
+/// and call `overlay_ready`. Keyed by overlay window label so rapid clicks
+/// on different folders never overwrite each other (old single-slot queue
+/// dropped the first request).
+#[derive(Debug, Clone)]
+pub(crate) struct PendingOpen {
+    folder_id: String,
+    cursor: Option<(i32, i32)>,
+    menu: bool,
+}
+
 pub struct AppState {
     pub config: Arc<RwLock<FoldersConfig>>,
-    pub pending_open_folder: Arc<Mutex<Option<(String, Option<(i32, i32)>)>>>,
-    pub overlay_ready: Arc<AtomicBool>,
+    pub(crate) pending_opens: Arc<Mutex<HashMap<String, PendingOpen>>>,
+    pub(crate) ready_windows: Arc<Mutex<HashSet<String>>>,
     pub installed_apps_cache: Arc<Mutex<Option<Vec<crate::system::InstalledAppEntry>>>>,
 }
 
@@ -38,8 +76,8 @@ impl AppState {
     pub fn new(initial_config: FoldersConfig) -> Self {
         Self {
             config: Arc::new(RwLock::new(initial_config)),
-            pending_open_folder: Arc::new(Mutex::new(None)),
-            overlay_ready: Arc::new(AtomicBool::new(false)),
+            pending_opens: Arc::new(Mutex::new(HashMap::new())),
+            ready_windows: Arc::new(Mutex::new(HashSet::new())),
             installed_apps_cache: Arc::new(Mutex::new(None)),
         }
     }
@@ -51,21 +89,30 @@ impl AppState {
         force_refresh: bool,
     ) -> Vec<crate::system::InstalledAppEntry> {
         if !force_refresh {
-            let guard = self.installed_apps_cache.lock().unwrap();
+            let guard = self.installed_apps_cache.lock().unwrap_or_else(|e| {
+                eprintln!("[DeskFolder] installed_apps_cache lock poisoned, recovering");
+                e.into_inner()
+            });
             if let Some(cached) = guard.as_ref() {
                 return cached.clone();
             }
         }
 
         let scanned = crate::system::scan_installed_apps(app);
-        let mut guard = self.installed_apps_cache.lock().unwrap();
+        let mut guard = self.installed_apps_cache.lock().unwrap_or_else(|e| {
+            eprintln!("[DeskFolder] installed_apps_cache lock poisoned, recovering");
+            e.into_inner()
+        });
         *guard = Some(scanned.clone());
         scanned
     }
 
     /// Read current config snapshot.
     pub fn get_config(&self) -> FoldersConfig {
-        self.config.read().unwrap().clone()
+        self.config.read().unwrap_or_else(|e| {
+            eprintln!("[DeskFolder] config lock poisoned, recovering");
+            e.into_inner()
+        }).clone()
     }
 
     /// Atomically mutate in-memory state, persist to disk, and broadcast to all windows.
@@ -73,7 +120,10 @@ impl AppState {
     where
         F: FnOnce(&mut FoldersConfig) -> Result<R, String>,
     {
-        let mut lock = self.config.write().unwrap();
+        let mut lock = self.config.write().unwrap_or_else(|e| {
+            eprintln!("[DeskFolder] config lock poisoned, recovering");
+            e.into_inner()
+        });
         let result = f(&mut lock)?;
         config::save(app, &lock)?;
         let snapshot = lock.clone();
@@ -96,7 +146,10 @@ impl AppState {
         let mut changed = false;
         let mut snapshot_to_emit = None;
         {
-            let mut lock = self.config.write().unwrap();
+            let mut lock = self.config.write().unwrap_or_else(|e| {
+                eprintln!("[DeskFolder] config lock poisoned, recovering");
+                e.into_inner()
+            });
             for folder in lock.folders.values_mut() {
                 // Check shortcut status
                 let sc_exists = shortcut::exists(app, folder);
@@ -188,6 +241,19 @@ impl AppState {
     /// Save or update an entire folder (including apps, customization, name, icons).
     pub fn save_folder(&self, app: &AppHandle, folder: Folder) -> Result<Folder, String> {
         let id = folder.id.clone();
+        // Self-target guard: reject DeskFolder exe / managed --open-folder entries.
+        {
+            let cfg = self.get_config();
+            let mut ids: Vec<String> = cfg.folders.keys().cloned().collect();
+            if !ids.contains(&id) {
+                ids.push(id.clone());
+            }
+            for a in &folder.apps {
+                if is_deskfolder_self_target(&a.path, a.arguments.as_deref(), &ids) {
+                    return Err("DeskFolder groups cannot be added inside another group".to_string());
+                }
+            }
+        }
         self.mutate_config(app, |cfg| {
             cfg.folders.insert(id.clone(), folder.clone());
             Ok(folder.clone())
@@ -230,13 +296,19 @@ impl AppState {
         })
     }
 
-    /// Delete a folder, remove its desktop shortcut, and persist.
+    /// Delete a folder, remove its desktop shortcut, close its overlay
+    /// window (if open), and persist.
     pub fn delete_folder(&self, app: &AppHandle, id: String) -> Result<(), String> {
         if let Some(folder) = self.get_config().folders.get(&id) {
             let _ = shortcut::remove(app, folder);
         } else {
             let _ = shortcut::remove_by_id(app, &id);
         }
+        let label = Self::overlay_window_label(&id);
+        if let Some(w) = app.get_webview_window(&label) {
+            let _ = w.close();
+        }
+        self.forget_overlay_window(&label);
         self.mutate_config(app, |cfg| {
             cfg.folders.remove(&id);
             Ok(())
@@ -274,8 +346,10 @@ impl AppState {
                     || path_lower.ends_with(&format!("/{}.lnk", clean_name))
             })
         };
-        let is_deskfolder_exe = path_lower.ends_with("deskfolder.exe")
-            || arguments.as_ref().map(|a| a.contains("--open-folder")).unwrap_or(false);
+        let is_deskfolder_exe = {
+            let ids: Vec<String> = self.get_config().folders.keys().cloned().collect();
+            is_deskfolder_self_target(path_clean, arguments.as_deref(), &ids)
+        };
 
         if is_deskfolder_shortcut || is_deskfolder_exe {
             return Err("DeskFolder groups cannot be added inside another group".to_string());
@@ -313,6 +387,8 @@ impl AppState {
         patch: AppEntryPatch,
     ) -> Result<AppEntry, String> {
         self.mutate_config(app, |cfg| {
+            // Snapshot managed ids before the mutable borrow below.
+            let ids: Vec<String> = cfg.folders.keys().cloned().collect();
             let folder = cfg
                 .folders
                 .get_mut(&folder_id)
@@ -345,6 +421,11 @@ impl AppState {
                 if !ic.trim().is_empty() {
                     entry.icon = ic;
                 }
+            }
+
+            // Self-target guard: patched entry must not point at DeskFolder itself.
+            if is_deskfolder_self_target(&entry.path, entry.arguments.as_deref(), &ids) {
+                return Err("DeskFolder groups cannot be added inside another group".to_string());
             }
 
             Ok(entry.clone())
@@ -446,7 +527,61 @@ impl AppState {
         })
     }
 
-    /// Deterministic atomic open folder sequence.
+    /// Overlay window label for a folder. One window per folder lets several
+    /// folders stay open at once (pinned windows are never disturbed by
+    /// opening another folder).
+    pub fn overlay_window_label(folder_id: &str) -> String {
+        format!("overlay-{}", folder_id)
+    }
+
+    /// Fetch the overlay window for a folder, creating it on demand with the
+    /// same config as the (now removed) static overlay window. Newly created
+    /// windows boot their WebView async and call `overlay_ready` when their
+    /// event listeners are attached.
+    ///
+    /// THREADING: window creation (WebView2) must run on the main thread or
+    /// a plain MTA worker — never on an STA COM thread that doesn't pump
+    /// messages (it hangs). Hook workers are plain threads (no CoInitialize),
+    /// Tauri command workers are fine, and setup pre-creates windows for all
+    /// existing folders on the main thread so steady-state clicks never
+    /// create windows at all.
+    pub(crate) fn ensure_overlay_window(
+        app: &AppHandle,
+        label: &str,
+    ) -> Result<tauri::WebviewWindow, String> {
+        if let Some(w) = app.get_webview_window(label) {
+            return Ok(w);
+        }
+        tauri::WebviewWindowBuilder::new(
+            app,
+            label,
+            tauri::WebviewUrl::App("index.html?mode=overlay".into()),
+        )
+        .title("DeskFolder Overlay")
+        .inner_size(360.0, 300.0)
+        .resizable(false)
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
+        .visible(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .build()
+        .map_err(|e| format!("create overlay window failed: {}", e))
+    }
+
+    /// Forget a window's ready/pending state (called when its window is
+    /// closed, e.g. after its folder was deleted).
+    fn forget_overlay_window(&self, label: &str) {
+        if let Ok(mut ready) = self.ready_windows.lock() {
+            ready.remove(label);
+        }
+        if let Ok(mut pending) = self.pending_opens.lock() {
+            pending.remove(label);
+        }
+    }
+
+    /// Deterministic atomic open folder sequence into its own window.
     pub fn open_folder(
         &self,
         app: &AppHandle,
@@ -472,48 +607,67 @@ impl AppState {
         let layout = monitor::compute_layout(folder.apps.len());
         let bounds = monitor::calculate_clamped_bounds(cx, cy, layout, monitor_info);
 
-        if let Some(overlay) = app.get_webview_window("overlay") {
-            // Position and resize window in physical pixels
-            overlay
-                .set_position(PhysicalPosition::new(bounds.x, bounds.y))
-                .map_err(|e| format!("set_position failed: {}", e))?;
-            overlay
-                .set_size(PhysicalSize::new(bounds.width, bounds.height))
-                .map_err(|e| format!("set_size failed: {}", e))?;
+        let label = Self::overlay_window_label(folder_id);
+        let overlay = Self::ensure_overlay_window(app, &label)?;
+        // Position and resize window in physical pixels
+        overlay
+            .set_position(PhysicalPosition::new(bounds.x, bounds.y))
+            .map_err(|e| format!("set_position failed: {}", e))?;
+        overlay
+            .set_size(PhysicalSize::new(bounds.width, bounds.height))
+            .map_err(|e| format!("set_size failed: {}", e))?;
 
-            // Notify frontend overlay component to display this folder with layout
-            let payload = OpenFolderPayload {
-                folder,
-                layout,
-            };
-            let _ = overlay.emit("open-overlay-folder", payload);
+        // Notify the folder's own overlay window to display this folder.
+        // Targeted emit (only that window's listeners fire) + label in the
+        // payload (frontend ignores payloads for other labels).
+        let payload = OpenFolderPayload {
+            folder,
+            layout,
+            window_label: label,
+        };
+        let _ = overlay.emit("open-overlay-folder", payload);
 
-            // Show and focus
-            overlay.show().map_err(|e| format!("show overlay failed: {}", e))?;
-            overlay.set_focus().map_err(|e| format!("focus overlay failed: {}", e))?;
-        } else {
-            return Err("Overlay window not found".to_string());
-        }
+        // Show and focus
+        overlay.show().map_err(|e| format!("show overlay failed: {}", e))?;
+        overlay.set_focus().map_err(|e| format!("focus overlay failed: {}", e))?;
 
         Ok(())
     }
 
-    /// Mark the overlay WebView as ready, and flush any pending open folder requests.
-    pub fn handle_overlay_ready(&self, app: &AppHandle) {
-        self.overlay_ready.store(true, Ordering::SeqCst);
+    /// Mark an overlay WebView as ready, and flush that window's pending open
+    /// request (if any). Each window flushes only its own queue entry.
+    pub fn handle_overlay_ready(&self, app: &AppHandle, window_label: &str) {
+        {
+            let mut ready = self.ready_windows.lock().unwrap_or_else(|e| {
+                eprintln!("[DeskFolder] ready_windows lock poisoned, recovering");
+                e.into_inner()
+            });
+            ready.insert(window_label.to_string());
+        }
         let pending = {
-            let mut lock = self.pending_open_folder.lock().unwrap();
-            lock.take()
+            let mut lock = self.pending_opens.lock().unwrap_or_else(|e| {
+                eprintln!("[DeskFolder] pending_opens lock poisoned, recovering");
+                e.into_inner()
+            });
+            lock.remove(window_label)
         };
 
-        if let Some((folder_id, cursor)) = pending {
+        if let Some(p) = pending {
             let app_clone = app.clone();
             let state = app.state::<AppState>();
-            let _ = state.open_folder(&app_clone, &folder_id, cursor);
+            if p.menu {
+                let _ = state.open_desktop_context_menu(&app_clone, &p.folder_id, p.cursor);
+            } else {
+                let _ = state.open_folder(&app_clone, &p.folder_id, p.cursor);
+            }
         }
     }
 
-    /// Queue or immediately execute an open folder request with instant cursor snapshot.
+    /// Queue or immediately execute an open folder request with instant
+    /// cursor snapshot. Per-window queue: rapid clicks on different folders
+    /// each get their own pending entry instead of overwriting one slot.
+    /// The window is created up-front so a first-ever click boots it and the
+    /// pending request flushes via `overlay_ready` — no more "click twice".
     pub fn request_open_folder(
         &self,
         app: &AppHandle,
@@ -521,11 +675,64 @@ impl AppState {
         cursor: Option<(i32, i32)>,
     ) {
         let initial_cursor = cursor.or_else(|| monitor::get_cursor_pos().ok());
-        if self.overlay_ready.load(Ordering::SeqCst) {
+        let label = Self::overlay_window_label(&folder_id);
+        let ready = self
+            .ready_windows
+            .lock()
+            .map(|r| r.contains(&label))
+            .unwrap_or(false);
+        if ready {
             let _ = self.open_folder(app, &folder_id, initial_cursor);
         } else {
-            let mut lock = self.pending_open_folder.lock().unwrap();
-            *lock = Some((folder_id, initial_cursor));
+            // Make sure the window exists so its WebView boots; the request
+            // flushes when it reports ready.
+            let _ = Self::ensure_overlay_window(app, &label);
+            let mut lock = self.pending_opens.lock().unwrap_or_else(|e| {
+                eprintln!("[DeskFolder] pending_opens lock poisoned, recovering");
+                e.into_inner()
+            });
+            lock.insert(
+                label,
+                PendingOpen {
+                    folder_id,
+                    cursor: initial_cursor,
+                    menu: false,
+                },
+            );
+        }
+    }
+
+    /// Open desktop right-click context menu into the folder's own window.
+    /// Same per-window ready/pending mechanics as `request_open_folder` so
+    /// the first right-click after (re)start works — no "click twice".
+    pub fn request_context_menu(
+        &self,
+        app: &AppHandle,
+        folder_id: &str,
+        cursor: (i32, i32),
+    ) {
+        let label = Self::overlay_window_label(folder_id);
+        let ready = self
+            .ready_windows
+            .lock()
+            .map(|r| r.contains(&label))
+            .unwrap_or(false);
+        if ready {
+            let _ = self.open_desktop_context_menu(app, folder_id, Some(cursor));
+        } else {
+            let _ = Self::ensure_overlay_window(app, &label);
+            let mut lock = self.pending_opens.lock().unwrap_or_else(|e| {
+                eprintln!("[DeskFolder] pending_opens lock poisoned, recovering");
+                e.into_inner()
+            });
+            lock.insert(
+                label,
+                PendingOpen {
+                    folder_id: folder_id.to_string(),
+                    cursor: Some(cursor),
+                    menu: true,
+                },
+            );
         }
     }
 
@@ -534,29 +741,33 @@ impl AppState {
         &self,
         app: &AppHandle,
         folder_id: &str,
-        cursor: (i32, i32),
+        cursor: Option<(i32, i32)>,
     ) -> Result<(), String> {
+        let (cx, cy) = match cursor {
+            Some(pt) => pt,
+            None => monitor::get_cursor_pos().unwrap_or((500, 500)),
+        };
         let cfg = self.get_config();
         let folder = match cfg.folders.get(folder_id) {
             Some(f) => f.clone(),
             None => return Err(format!("Folder '{}' not found", folder_id)),
         };
 
-        let monitor_info = monitor::get_monitor_at_point(cursor.0, cursor.1)?;
+        let monitor_info = monitor::get_monitor_at_point(cx, cy)?;
         let scale = monitor_info.dpi_scale;
         let menu_w = (230.0 * scale) as u32;
         let menu_h = (260.0 * scale) as u32;
 
         // Clamp coordinates so menu stays fully inside the screen work area
-        let mut x = cursor.0;
-        let mut y = cursor.1;
+        let mut x = cx;
+        let mut y = cy;
         let max_x = monitor_info.work_area.right - menu_w as i32;
         let max_y = monitor_info.work_area.bottom - menu_h as i32;
         if x > max_x {
-            x = cursor.0 - menu_w as i32;
+            x = cx - menu_w as i32;
         }
         if y > max_y {
-            y = cursor.1 - menu_h as i32;
+            y = cy - menu_h as i32;
         }
         if x < monitor_info.work_area.left {
             x = monitor_info.work_area.left;
@@ -565,18 +776,24 @@ impl AppState {
             y = monitor_info.work_area.top;
         }
 
-        if let Some(overlay) = app.get_webview_window("overlay") {
-            overlay
-                .set_position(PhysicalPosition::new(x, y))
-                .map_err(|e| format!("set_position failed: {}", e))?;
-            overlay
-                .set_size(PhysicalSize::new(menu_w, menu_h))
-                .map_err(|e| format!("set_size failed: {}", e))?;
+        let label = Self::overlay_window_label(folder_id);
+        let overlay = Self::ensure_overlay_window(app, &label)?;
+        overlay
+            .set_position(PhysicalPosition::new(x, y))
+            .map_err(|e| format!("set_position failed: {}", e))?;
+        overlay
+            .set_size(PhysicalSize::new(menu_w, menu_h))
+            .map_err(|e| format!("set_size failed: {}", e))?;
 
-            let _ = overlay.emit("open-desktop-context-menu", OpenMenuPayload { folder });
-            overlay.show().map_err(|e| format!("show overlay failed: {}", e))?;
-            overlay.set_focus().map_err(|e| format!("focus overlay failed: {}", e))?;
-        }
+        let _ = overlay.emit(
+            "open-desktop-context-menu",
+            OpenMenuPayload {
+                folder,
+                window_label: label,
+            },
+        );
+        overlay.show().map_err(|e| format!("show overlay failed: {}", e))?;
+        overlay.set_focus().map_err(|e| format!("focus overlay failed: {}", e))?;
         Ok(())
     }
 }

@@ -33,6 +33,7 @@ import {
   Coffee,
   CheckCircle2,
   AlertCircle,
+  AlertTriangle,
   Folder as FolderIcon,
   Layers,
   Settings,
@@ -45,7 +46,6 @@ import {
   toggleMaximizeDashboard,
   quitApp,
   exportConfig,
-  importConfig,
   openExternalUrl,
   getSystemAccent,
   extractIcon,
@@ -67,24 +67,32 @@ export const Dashboard: React.FC<DashboardProps> = ({ devMode = false }) => {
   const deleteFolder = useFolderStore((s) => s.deleteFolder);
   const reorderFolders = useFolderStore((s) => s.reorderFolders);
   const repairShortcut = useFolderStore((s) => s.repairShortcut);
+  const refreshHealth = useFolderStore((s) => s.refreshHealth);
   const openFolder = useFolderStore((s) => s.openFolder);
   const hydrate = useFolderStore((s) => s.hydrate);
+  const importConfig = useFolderStore((s) => s.importConfig);
 
   React.useEffect(() => {
     hydrate();
+    // Detection-only re-check so a .lnk deleted in Explorer while the app
+    // runs shows the re-add/remove banner without needing a restart.
+    refreshHealth().catch(() => {});
     const onFocus = () => {
       hydrate();
+      refreshHealth().catch(() => {});
     };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [hydrate]);
+  }, [hydrate, refreshHealth]);
 
   React.useEffect(() => {
+    let cancelled = false;
     let unlistenEdit: (() => void) | undefined;
     let unlistenAdd: (() => void) | undefined;
 
     import("@tauri-apps/api/event")
       .then(({ listen }) => {
+        if (cancelled) return;
         listen<string>("open-edit-folder", (event) => {
           const folderId = event.payload;
           const currentFolders = useFolderStore.getState().folders;
@@ -92,7 +100,8 @@ export const Dashboard: React.FC<DashboardProps> = ({ devMode = false }) => {
             setEditingGroup(currentFolders[folderId]);
           }
         }).then((un) => {
-          unlistenEdit = un;
+          if (cancelled) un();
+          else unlistenEdit = un;
         });
 
         listen<string>("open-add-app-folder", (event) => {
@@ -102,12 +111,14 @@ export const Dashboard: React.FC<DashboardProps> = ({ devMode = false }) => {
             setEditingGroup(currentFolders[folderId]);
           }
         }).then((un) => {
-          unlistenAdd = un;
+          if (cancelled) un();
+          else unlistenAdd = un;
         });
       })
       .catch(() => {});
 
     return () => {
+      cancelled = true;
       if (unlistenEdit) unlistenEdit();
       if (unlistenAdd) unlistenAdd();
     };
@@ -124,9 +135,17 @@ export const Dashboard: React.FC<DashboardProps> = ({ devMode = false }) => {
     message: string;
   } | null>(null);
 
+  const toastTimerRef = React.useRef<number | undefined>(undefined);
+  React.useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== undefined) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
   const showToast = (type: "success" | "error", message: string) => {
     setToast({ type, message });
-    setTimeout(() => setToast(null), 4000);
+    if (toastTimerRef.current !== undefined) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 4000);
   };
 
   const folderList = useMemo(() => {
@@ -713,7 +732,36 @@ const GroupCard: React.FC<GroupCardProps> = ({
     }
   };
 
+  const isShortcutMissing =
+    !!folder.shortcutStatus && folder.shortcutStatus !== "ok";
+
   return (
+    <>
+      {isShortcutMissing && (
+        <div
+          className="w-full rounded-xl border border-amber-500/30 bg-amber-500/[0.08] px-3 py-2 flex items-center gap-2 text-[11px]"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <AlertTriangle size={13} className="text-amber-400 shrink-0" />
+          <span className="text-amber-200/90 truncate flex-1">
+            Desktop icon deleted
+          </span>
+          <button
+            onClick={onRepairShortcut}
+            className="px-2 py-1 rounded-md bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 font-medium transition-colors shrink-0"
+            title="Recreate the desktop shortcut for this group"
+          >
+            Re-add
+          </button>
+          <button
+            onClick={onDelete}
+            className="px-2 py-1 rounded-md hover:bg-red-500/20 text-neutral-400 hover:text-red-300 transition-colors shrink-0"
+            title="Remove this group from DeskFolder"
+          >
+            Remove
+          </button>
+        </div>
+      )}
     <div
       onClick={onEdit}
       onDragOver={(e) => {
@@ -895,6 +943,7 @@ const GroupCard: React.FC<GroupCardProps> = ({
         </AnimatePresence>
       </div>
     </div>
+    </>
   );
 };
 

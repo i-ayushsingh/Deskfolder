@@ -4,8 +4,9 @@
 
 import React from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { X, Settings, ExternalLink, ShieldCheck, Github, User } from "lucide-react";
+import { X, Settings, ExternalLink, Github, User } from "lucide-react";
 import { openExternalUrl } from "../lib/tauri";
+import { APP_VERSION, RELEASES_URL } from "../lib/version";
 
 interface SettingsModalProps {
   open: boolean;
@@ -69,13 +70,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     Version
                   </span>
                   <span className="text-[11px] text-neutral-400">
-                    DeskFolder v0.1.0 (Release)
+                    DeskFolder v{APP_VERSION} (Release)
                   </span>
                 </div>
-                <div className="flex items-center gap-1 text-emerald-400 text-xs font-medium">
-                  <ShieldCheck size={14} />
-                  <span>Up to date</span>
-                </div>
+                <button
+                  onClick={() => openExternalUrl(RELEASES_URL)}
+                  className="px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-xs font-medium text-white transition-colors flex items-center gap-1 shrink-0"
+                >
+                  <span>Check for updates</span>
+                  <ExternalLink size={11} />
+                </button>
               </div>
 
               {/* GitHub Repository */}

@@ -13,7 +13,7 @@ DeskFolder is an open-source project bringing mobile-style app folders to the Wi
 1. **Rust**: (1.77.2+) via [rustup.rs](https://rustup.rs/)
 2. **Node.js**: (20+ LTS) via [nodejs.org](https://nodejs.org/)
 3. **C++ Build Tools**: Microsoft Visual Studio C++ Build Tools (with "Desktop development with C++" workload)
-4. **WebView2 Runtime**: Included on Windows 10/11 by default
+4. **WebView2 Runtime**: Included on Windows 11 by default
 
 ### Getting Started
 

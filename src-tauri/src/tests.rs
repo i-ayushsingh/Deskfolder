@@ -64,7 +64,7 @@ mod tests {
         assert_eq!(sanitize_name("Normal Folder"), "Normal Folder");
         assert_eq!(sanitize_name("Dev/Tools: <C++ & Rust>*?"), "Dev Tools   C++ & Rust");
         assert_eq!(sanitize_name("   "), "Folder");
-        assert_eq!(sanitize_name("COM1"), "COM1");
+        assert_eq!(sanitize_name("COM1"), "COM1_");
     }
 
     // ------------------------------------------------------------

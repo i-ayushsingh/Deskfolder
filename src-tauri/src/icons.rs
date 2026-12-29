@@ -55,6 +55,7 @@ pub fn extract_icon(app: &AppHandle, target_path: &str) -> Result<String, String
     #[cfg(windows)]
     {
         extract_windows_icon(target, &output_file)?;
+        prune_icon_cache(app, 500);
         let bytes = fs::read(&output_file).map_err(|e| format!("read icon: {}", e))?;
         let b64 = base64_encode(&bytes);
         Ok(format!("data:image/png;base64,{}", b64))
@@ -63,6 +64,36 @@ pub fn extract_icon(app: &AppHandle, target_path: &str) -> Result<String, String
     #[cfg(not(windows))]
     {
         Err("Icon extraction is only supported on Windows".to_string())
+    }
+}
+
+/// Cap icon cache at `max_files` files, deleting oldest by mtime. Best-effort; never errors.
+pub fn prune_icon_cache(app: &AppHandle, max_files: usize) {
+    let dir = match icon_cache_dir(app) {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+    let rd = match fs::read_dir(&dir) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    let mut entries: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_file() {
+            continue;
+        }
+        let mt = fs::metadata(&p)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        entries.push((mt, p));
+    }
+    if entries.len() <= max_files {
+        return;
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0)); // oldest first
+    for (_, p) in entries.iter().take(entries.len() - max_files) {
+        let _ = fs::remove_file(p);
     }
 }
 
@@ -307,8 +338,25 @@ pub fn resolve_shortcut_target(lnk_path: &Path) -> Option<PathBuf> {
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
     use windows::core::Interface;
 
+    struct ComApt {
+        initialized: bool,
+    }
+    impl ComApt {
+        fn new() -> Self {
+            let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+            Self { initialized }
+        }
+    }
+    impl Drop for ComApt {
+        fn drop(&mut self) {
+            if self.initialized {
+                unsafe { windows::Win32::System::Com::CoUninitialize() };
+            }
+        }
+    }
+
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _guard = ComApt::new();
         if let Ok(shell_link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) {
             if let Ok(persist_file) = shell_link.cast::<IPersistFile>() {
                 let wide_null: Vec<u16> = lnk_path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -336,7 +384,7 @@ fn extract_windows_icon(target: &Path, output_png: &Path) -> Result<(), String> 
     use windows::core::PCWSTR;
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, SelectObject,
-        BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HGDIOBJ,
+        BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HGDIOBJ, RGBQUAD,
     };
     use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
     use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, PrivateExtractIconsW, HICON, ICONINFO};
@@ -366,7 +414,7 @@ fn extract_windows_icon(target: &Path, output_png: &Path) -> Result<(), String> 
             256,
             Some(&mut hicons[..]),
             Some(icon_ids.as_mut_ptr()),
-            0,
+            1,
         );
 
         // 2. Fallback to 128x128
@@ -378,7 +426,7 @@ fn extract_windows_icon(target: &Path, output_png: &Path) -> Result<(), String> 
                 128,
                 Some(&mut hicons[..]),
                 Some(icon_ids.as_mut_ptr()),
-                0,
+                1,
             );
         }
 
@@ -391,7 +439,7 @@ fn extract_windows_icon(target: &Path, output_png: &Path) -> Result<(), String> 
                 64,
                 Some(&mut hicons[..]),
                 Some(icon_ids.as_mut_ptr()),
-                0,
+                1,
             );
         }
 
@@ -449,7 +497,9 @@ fn extract_windows_icon(target: &Path, output_png: &Path) -> Result<(), String> 
         let width = bm.bmWidth;
         let height = bm.bmHeight;
 
-        if width <= 0 || height <= 0 {
+        // Guard absurd dims from crafted icons before any i32 arithmetic or
+        // allocation (real icons are <= 256px; cap generously at 1024).
+        if width <= 0 || height <= 0 || width > 1024 || height > 1024 {
             let _ = DeleteObject(HGDIOBJ(hbm_color.0));
             if !hbm_mask.is_invalid() {
                 let _ = DeleteObject(HGDIOBJ(hbm_mask.0));
@@ -457,6 +507,10 @@ fn extract_windows_icon(target: &Path, output_png: &Path) -> Result<(), String> 
             let _ = DestroyIcon(hicon);
             return Err("Invalid icon dimensions".to_string());
         }
+        let pixel_count = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| "Icon dimensions overflow".to_string())?;
 
         let hdc_screen = HDC(std::ptr::null_mut());
         let hdc_mem = CreateCompatibleDC(hdc_screen);
@@ -493,7 +547,7 @@ fn extract_windows_icon(target: &Path, output_png: &Path) -> Result<(), String> 
             ..Default::default()
         };
 
-        let mut raw_pixels: Vec<u8> = vec![0; (width * height * 4) as usize];
+        let mut raw_pixels: Vec<u8> = vec![0; pixel_count];
         let get_di_res = GetDIBits(
             hdc_mem,
             hbm_color,
@@ -516,7 +570,7 @@ fn extract_windows_icon(target: &Path, output_png: &Path) -> Result<(), String> 
         }
 
         // Convert BGRA to RGBA
-        let mut rgba_pixels: Vec<u8> = vec![0; (width * height * 4) as usize];
+        let mut rgba_pixels: Vec<u8> = vec![0; pixel_count];
         let mut has_alpha = false;
         for i in (0..raw_pixels.len()).step_by(4) {
             let b = raw_pixels[i];
@@ -534,32 +588,53 @@ fn extract_windows_icon(target: &Path, output_png: &Path) -> Result<(), String> 
             rgba_pixels[i + 3] = a;
         }
 
-        // If alpha channel is all zeros, use 1-bit mask to compute transparency
+        // If alpha channel is all zeros, use 1-bit mask to compute transparency.
+        // NOTE: a 1bpp DIB_RGB_COLORS read REQUIRES a 2-entry palette; without
+        // it GetDIBits fails and every icon falls back to fully opaque
+        // (square boxes instead of transparency). BITMAPINFO only embeds one
+        // RGBQUAD, so the palette lives in an oversized backing buffer.
         if !has_alpha {
             if !hbm_mask.is_invalid() {
-                let mut mask_bmi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: width,
-                        biHeight: -height,
-                        biPlanes: 1,
-                        biBitCount: 1,
-                        biCompression: BI_RGB.0,
-                        ..Default::default()
-                    },
-                    ..Default::default()
+                let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
+                let quad_size = std::mem::size_of::<RGBQUAD>();
+                let mut mask_bmi_buf = vec![0u8; header_size + 2 * quad_size];
+                let mask_bmi = mask_bmi_buf.as_mut_ptr() as *mut BITMAPINFO;
+                (*mask_bmi).bmiHeader.biSize = header_size as u32;
+                (*mask_bmi).bmiHeader.biWidth = width;
+                (*mask_bmi).bmiHeader.biHeight = -height;
+                (*mask_bmi).bmiHeader.biPlanes = 1;
+                (*mask_bmi).bmiHeader.biBitCount = 1;
+                (*mask_bmi).bmiHeader.biCompression = BI_RGB.0;
+                let palette = mask_bmi_buf.as_mut_ptr().add(header_size) as *mut RGBQUAD;
+                // Index 0 = black, index 1 = white (mask bit 1 = transparent).
+                *palette = RGBQUAD {
+                    rgbBlue: 0,
+                    rgbGreen: 0,
+                    rgbRed: 0,
+                    rgbReserved: 0,
+                };
+                *palette.add(1) = RGBQUAD {
+                    rgbBlue: 255,
+                    rgbGreen: 255,
+                    rgbRed: 255,
+                    rgbReserved: 0,
                 };
                 let mask_row_bytes = ((width + 31) / 32) * 4;
-                let mut mask_pixels = vec![0u8; (mask_row_bytes * height) as usize];
+                let mask_len = (mask_row_bytes as usize)
+                    .checked_mul(height as usize)
+                    .ok_or_else(|| "Icon mask dimensions overflow".to_string())?;
+                let mut mask_pixels = vec![0u8; mask_len];
                 let mask_res = GetDIBits(
                     hdc_mem,
                     hbm_mask,
                     0,
                     height as u32,
                     Some(mask_pixels.as_mut_ptr() as *mut _),
-                    &mut mask_bmi,
+                    &mut *mask_bmi,
                     DIB_RGB_COLORS,
                 );
+                // Keep the buffer alive across the call.
+                std::mem::drop(mask_bmi_buf);
                 if mask_res > 0 {
                     for y in 0..height {
                         for x in 0..width {

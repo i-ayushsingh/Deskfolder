@@ -314,6 +314,13 @@ export async function repairShortcut(folderId: string): Promise<string> {
   return invoke<string>("repair_shortcut", { folderId });
 }
 
+/** Detection-only health re-check (shortcut + target existence). Rust
+ * persists and broadcasts `state-updated` when anything changed. */
+export async function refreshHealth(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("refresh_health");
+}
+
 export async function extractIcon(targetPath: string): Promise<string | null> {
   if (!isTauri()) return null;
   try {

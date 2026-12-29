@@ -10,7 +10,8 @@ use crate::icons;
 use crate::launcher;
 use crate::models::{AppEntry, Folder, FoldersConfig};
 use crate::state::{AppEntryPatch, AppState};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, Window};
+use uuid::Uuid;
 
 /// Load authoritative state from Rust.
 #[tauri::command]
@@ -108,12 +109,13 @@ pub fn open_folder(
     state.open_folder(&app, &folder_id, None)
 }
 
-/// Close and hide the overlay window.
+/// Close and hide the calling overlay window (per-folder windows: each
+/// overlay hides only itself, other folders stay open).
 #[tauri::command]
-pub fn close_overlay(app: AppHandle) -> Result<(), String> {
-    if let Some(win) = app.get_webview_window("overlay") {
-        let _ = win.hide();
-    }
+pub fn close_overlay(window: Window) -> Result<(), String> {
+    window
+        .hide()
+        .map_err(|e| format!("hide overlay failed: {}", e))?;
     Ok(())
 }
 
@@ -199,6 +201,16 @@ pub fn validate_app(path: String) -> Result<bool, String> {
     Ok(launcher::validate_target(&path))
 }
 
+/// Re-check shortcut + target health for all folders and apps.
+/// Detection only (never recreates anything): persists and broadcasts via
+/// `state-updated` when any `shortcutStatus`/`missing` flag changes, so the
+/// dashboard banner ("Desktop icon deleted — re-add or remove?") stays
+/// current while the app runs, not just after a restart.
+#[tauri::command]
+pub fn refresh_health(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.validate_all_apps(&app)
+}
+
 /// Repair missing or broken desktop shortcut.
 #[tauri::command]
 pub fn repair_shortcut(
@@ -222,6 +234,15 @@ pub fn reorder_folders(
 /// Reveal an executable or shortcut in Windows File Explorer.
 #[tauri::command]
 pub fn reveal_in_explorer(path: String) -> Result<(), String> {
+    if path.is_empty() {
+        return Err("reveal_in_explorer: empty path".to_string());
+    }
+    if path.len() > 32767 {
+        return Err("reveal_in_explorer: path too long".to_string());
+    }
+    if path.contains('\0') {
+        return Err("reveal_in_explorer: path contains NUL".to_string());
+    }
     #[cfg(windows)]
     {
         use std::process::Command;
@@ -238,24 +259,65 @@ pub fn reveal_in_explorer(path: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate an open_url target: allowlist http/https/mailto only.
+fn validate_open_url(url: &str) -> Result<(), String> {
+    if url.is_empty() {
+        return Err("open_url: empty URL".to_string());
+    }
+    if url.len() > 2048 {
+        return Err("open_url: URL too long".to_string());
+    }
+    if url.contains('\0') {
+        return Err("open_url: URL contains NUL".to_string());
+    }
+    if url.chars().any(|c| c.is_control()) {
+        return Err("open_url: URL contains control characters".to_string());
+    }
+    if url.contains('"') || url.contains('\'') || url.contains('`') {
+        return Err("open_url: URL contains quotes".to_string());
+    }
+    if url.starts_with("\\\\") {
+        return Err("open_url: UNC paths not allowed".to_string());
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:") {
+        Ok(())
+    } else {
+        Err("open_url: only http://, https:// and mailto: URLs are allowed".to_string())
+    }
+}
+
 /// Open a URL in the user's default web browser.
 #[tauri::command]
 pub fn open_url(url: String) -> Result<(), String> {
+    let clean = url.trim().to_string();
+    validate_open_url(&clean)?;
     #[cfg(windows)]
     {
-        use std::process::Command;
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-        Command::new("cmd")
-            .args(&["/c", "start", "", &url])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("Failed to open URL: {}", e))?;
+        let wide_verb: Vec<u16> = std::ffi::OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let wide_url: Vec<u16> = std::ffi::OsStr::new(&clean).encode_wide().chain(Some(0)).collect();
+        unsafe {
+            let result = ShellExecuteW(
+                None,
+                PCWSTR::from_raw(wide_verb.as_ptr()),
+                PCWSTR::from_raw(wide_url.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+            if (result.0 as usize) <= 32 {
+                return Err(format!("Failed to open URL: ShellExecuteW code {}", result.0 as usize));
+            }
+        }
     }
     #[cfg(not(windows))]
     {
-        let _ = open::that(&url);
+        return Err("open_url only supported on Windows in v0.2.0".to_string());
     }
     Ok(())
 }
@@ -271,10 +333,14 @@ pub fn launch_app(
     folder_id: Option<String>,
     app_id: Option<String>,
 ) -> Result<(), String> {
-    if let (Some(fid), Some(aid)) = (folder_id, app_id) {
-        state.record_app_launch(&app, &fid, &aid);
+    let result = launcher::launch_app(&path, arguments.as_deref(), working_dir.as_deref());
+    // Record MRU timestamp only after a successful launch (never on failure).
+    if result.is_ok() {
+        if let (Some(fid), Some(aid)) = (folder_id.as_ref(), app_id.as_ref()) {
+            state.record_app_launch(&app, fid, aid);
+        }
     }
-    launcher::launch_app(&path, arguments.as_deref(), working_dir.as_deref())
+    result
 }
 
 /// Extract icon from .exe or .lnk asynchronously and cache as PNG.
@@ -292,6 +358,19 @@ pub fn export_config(
     state: State<'_, AppState>,
     destination_path: String,
 ) -> Result<(), String> {
+    if destination_path.is_empty() {
+        return Err("export_config: empty destination path".to_string());
+    }
+    if destination_path.contains('\0') {
+        return Err("export_config: destination contains NUL".to_string());
+    }
+    if !destination_path.to_ascii_lowercase().ends_with(".json") {
+        return Err("export_config: destination must end with .json".to_string());
+    }
+    let lower = destination_path.to_ascii_lowercase();
+    if lower.contains("start menu\\programs\\startup") || lower.contains("system32") {
+        return Err("export_config: destination inside Startup/System32 is not allowed".to_string());
+    }
     let cfg = state.get_config();
     config::export_config(&app, &destination_path, &cfg)
 }
@@ -303,7 +382,31 @@ pub fn import_config(
     state: State<'_, AppState>,
     source_path: String,
 ) -> Result<FoldersConfig, String> {
+    // Size cap before parsing (2 MB).
+    let meta = std::fs::metadata(&source_path).map_err(|e| format!("import stat failed: {}", e))?;
+    if meta.len() > 2 * 1024 * 1024 {
+        return Err("import_config: file exceeds 2 MB cap".to_string());
+    }
     let mut imported = config::import_config(&app, &source_path)?;
+    // Count caps after parse.
+    let total_apps: usize = imported.folders.values().map(|f| f.apps.len()).sum();
+    if imported.folders.len() > 100 || total_apps > 2000 {
+        return Err("import_config: config exceeds caps (max 100 folders / 2000 apps)".to_string());
+    }
+    // Sanitize: regen non-UUID ids, strip untrusted shortcut paths, reset missing flags.
+    for folder in imported.folders.values_mut() {
+        if Uuid::parse_str(&folder.id).is_err() {
+            folder.id = Uuid::new_v4().to_string();
+        }
+        folder.shortcut_path = None;
+        folder.shortcut_status = None;
+        for app_entry in folder.apps.iter_mut() {
+            if Uuid::parse_str(&app_entry.id).is_err() {
+                app_entry.id = Uuid::new_v4().to_string();
+            }
+            app_entry.missing = !launcher::validate_target(&app_entry.path);
+        }
+    }
     // Reconcile desktop shortcuts for all imported folders (Fix B8)
     for folder in imported.folders.values_mut() {
         if let Ok(sc_path) = crate::shortcut::create_or_update(&app, folder) {
@@ -315,16 +418,18 @@ pub fn import_config(
     Ok(imported)
 }
 
-/// Handshake from overlay WebView signaling ready state.
+/// Handshake from an overlay WebView signaling ready state. Flushes that
+/// window's pending open request (each folder window boots independently).
 #[tauri::command]
-pub fn overlay_ready(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    state.handle_overlay_ready(&app);
+pub fn overlay_ready(app: AppHandle, window: Window, state: State<'_, AppState>) -> Result<(), String> {
+    state.handle_overlay_ready(&app, window.label());
     Ok(())
 }
 
 /// Exit the entire DeskFolder process.
 #[tauri::command]
 pub fn quit_app(app: AppHandle) -> Result<(), String> {
+    crate::hook::shutdown_hook();
     app.exit(0);
     Ok(())
 }

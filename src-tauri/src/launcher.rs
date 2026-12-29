@@ -60,16 +60,38 @@ pub fn resolve_working_dir(target_path: &Path, explicit_dir: Option<&str>) -> Op
 
 #[cfg(windows)]
 fn resolve_shortcut_target(lnk_path: &Path) -> Option<(PathBuf, Option<String>, Option<PathBuf>)> {
+// NOTE (audit): this is the single resolved-target helper — reuse it for any
+// future .lnk inspection (validation, import sanitization) instead of adding
+// a second COM reader. The exists() gate in launch_app stays as the launch
+// precondition; resolution never replaces it.
     use std::os::windows::ffi::OsStrExt;
     use windows::core::{Interface, PCWSTR};
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER,
         COINIT_APARTMENTTHREADED, IPersistFile, STGM_READ,
     };
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 
+    // Single RAII COM guard: init on construction, uninit on Drop exactly once.
+    struct ComApt {
+        initialized: bool,
+    }
+    impl ComApt {
+        fn new() -> Self {
+            let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+            Self { initialized }
+        }
+    }
+    impl Drop for ComApt {
+        fn drop(&mut self) {
+            if self.initialized {
+                unsafe { windows::Win32::System::Com::CoUninitialize() };
+            }
+        }
+    }
+
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _guard = ComApt::new();
 
         let shell_link: Result<IShellLinkW, _> = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER);
         if let Ok(link) = shell_link {
@@ -88,8 +110,6 @@ fn resolve_shortcut_target(lnk_path: &Path) -> Option<(PathBuf, Option<String>, 
                     let args_str = String::from_utf16_lossy(&args_buf).trim_matches(char::from(0)).to_string();
                     let dir_str = String::from_utf16_lossy(&dir_buf).trim_matches(char::from(0)).to_string();
 
-                    CoUninitialize();
-
                     if !target_str.is_empty() {
                         let target_path = PathBuf::from(target_str);
                         let target_args = if args_str.is_empty() { None } else { Some(args_str) };
@@ -99,7 +119,6 @@ fn resolve_shortcut_target(lnk_path: &Path) -> Option<(PathBuf, Option<String>, 
                 }
             }
         }
-        CoUninitialize();
     }
     None
 }

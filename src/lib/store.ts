@@ -62,7 +62,11 @@ interface FolderState {
 
   // Shortcut Actions
   repairShortcut: (folderId: string) => Promise<string>;
+  refreshHealth: () => Promise<void>;
   openFolder: (folderId: string) => Promise<void>;
+
+  // Config Actions
+  importConfig: (sourcePath: string) => Promise<void>;
 }
 
 let listenerInitialized = false;
@@ -240,7 +244,20 @@ export const useFolderStore = create<FolderState>((set, get) => ({
     return repairShortcut(folderId);
   },
 
+  async refreshHealth() {
+    const { refreshHealth } = await import("./tauri");
+    // Rust broadcasts `state-updated` when flags change; the existing
+    // listener syncs the store. No local set needed.
+    await refreshHealth();
+  },
+
   async openFolder(folderId) {
     await openFolder(folderId);
+  },
+
+  async importConfig(sourcePath: string) {
+    const { importConfig } = await import("./tauri");
+    await importConfig(sourcePath);
+    await get().hydrate();
   },
 }));

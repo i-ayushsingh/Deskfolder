@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.2.0] - 2026-09-24
+
+### 🔧 Fixed
+- **App-not-opening on install**: `main` window now starts `visible:true` (setup ordering hardened) so the OS shows the window even if background setup struggles; overlay stays hidden until invoked.
+- **Startup data-loss sweep**: hardened startup path against wiping user state on first/invalid load.
+- **Hook off-thread + pause + Shift-bypass**: low-level mouse hook no longer blocks the input thread, supports pause, and Shift-click bypasses interception.
+- **Shortcut containment + collision suffix**: desktop shortcuts are contained to DeskFolder-owned links; name collisions get a suffix instead of overwriting.
+- **ShellExecute allowlist**: external URLs open via allowlisted `ShellExecuteW` (no new `open` crate dependency).
+- **Import caps**: config import enforces size/count caps before applying.
+- **AppID unify**: single identifier `com.deskfolder.desktop` everywhere.
+- **Bounded icon cache**: icon cache is size-bounded (see backend notes).
+
+### 📦 Release & Docs
+- Single version truth: `0.2.0` in `package.json`, `tauri.conf.json`, `Cargo.toml`, and `src/lib/version.ts` (`APP_VERSION`); Settings shows the real version with a **Check for updates** link (false "Up to date" badge removed — no auto-updater in 0.2.0).
+- **Windows 11 build 22000+ floor** documented (soft-warn; hard block deferred). Tauri has no OS-minimum config key, so the floor lives in README/release notes, not `tauri.conf.json`.
+- Installers are **unsigned** — expect SmartScreen; verify with `SHA256SUMS.txt` (published per release).
+- Microsoft Store / UWP apps are not yet enumerated (Win32 only).
+- `minimumWebview2Version 110.0.1531.0` enforced by the Windows installer.
+
+---
+
 ## [0.1.0-beta] - 2026-08-21
 
 ### 🚀 Highlights

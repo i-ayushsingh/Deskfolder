@@ -13,7 +13,7 @@ fn main() {
         use windows::core::HSTRING;
         use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
         unsafe {
-            let id = HSTRING::from("com.deskfolder.app");
+            let id = HSTRING::from("com.deskfolder.desktop");
             let _ = SetCurrentProcessExplicitAppUserModelID(&id);
         }
     }
