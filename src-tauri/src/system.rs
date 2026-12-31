@@ -54,50 +54,68 @@ pub fn get_system_accent_color() -> String {
     "#0078d4".to_string()
 }
 
+#[cfg(feature = "qa-isolation")]
+static QA_AUTOSTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Check whether DeskFolder is registered to start automatically at Windows sign-in
 /// (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\DeskFolder`).
 /// Default is OFF — nothing is written until the user explicitly enables it.
+/// Under `--features qa-isolation`, reads an in-memory simulated flag instead.
 pub fn get_autostart_enabled() -> bool {
-    #[cfg(windows)]
+    #[cfg(feature = "qa-isolation")]
     {
-        use windows::core::w;
-        use windows::Win32::System::Registry::{
-            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
-            REG_VALUE_TYPE,
-        };
+        QA_AUTOSTART.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(feature = "qa-isolation"))]
+    {
+        #[cfg(windows)]
+        {
+            use windows::core::w;
+            use windows::Win32::System::Registry::{
+                RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+                REG_VALUE_TYPE,
+            };
 
-        unsafe {
-            let mut hkey = HKEY::default();
-            if RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
-                0,
-                KEY_READ,
-                &mut hkey,
-            )
-            .is_ok()
-            {
-                let mut val_type = REG_VALUE_TYPE(0);
-                let mut size: u32 = 0;
-                let res = RegQueryValueExW(
-                    hkey,
-                    w!("DeskFolder"),
-                    None,
-                    Some(&mut val_type),
-                    None,
-                    Some(&mut size),
-                );
-                let _ = RegCloseKey(hkey);
-                return res.is_ok() && size > 0;
+            unsafe {
+                let mut hkey = HKEY::default();
+                if RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+                    0,
+                    KEY_READ,
+                    &mut hkey,
+                )
+                .is_ok()
+                {
+                    let mut val_type = REG_VALUE_TYPE(0);
+                    let mut size: u32 = 0;
+                    let res = RegQueryValueExW(
+                        hkey,
+                        w!("DeskFolder"),
+                        None,
+                        Some(&mut val_type),
+                        None,
+                        Some(&mut size),
+                    );
+                    let _ = RegCloseKey(hkey);
+                    return res.is_ok() && size > 0;
+                }
             }
         }
+        false
     }
-    false
 }
 
 /// Enable or disable DeskFolder autostart at Windows sign-in (starts with `--background`).
+/// Under `--features qa-isolation`, mutates an in-memory simulated flag without touching HKCU.
 pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
-    #[cfg(windows)]
+    #[cfg(feature = "qa-isolation")]
+    {
+        QA_AUTOSTART.store(enabled, std::sync::atomic::Ordering::SeqCst);
+        eprintln!("[DeskFolder QA MODE] Simulated autostart={}", enabled);
+        return Ok(());
+    }
+    #[cfg(all(windows, not(feature = "qa-isolation")))]
     {
         use std::os::windows::ffi::OsStrExt;
         use windows::core::w;
@@ -148,7 +166,7 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
             result
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(all(not(windows), not(feature = "qa-isolation")))]
     {
         let _ = enabled;
         Err("Autostart is only supported on Windows".to_string())
@@ -166,14 +184,407 @@ pub struct InstalledAppEntry {
     pub name: String,
     pub path: String,
     pub icon: Option<String>,
+    /// Discovery category: "app" (everyday user application) or "system" (OS/SDK/admin utility or 32-bit duplicate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
 }
 
 /// Count of entries skipped for exceeding max scan depth (telemetry via eprintln).
 static SKIPPED_DEEP_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+/// Case- and separator-normalized path key for reliable deduplication across Start Menu and App Paths.
+pub fn normalize_dedup_path(path: &str) -> String {
+    path.trim().replace('/', "\\").to_ascii_lowercase()
+}
+
+/// Extensions that are never direct interactive applications in the picker.
+pub fn is_non_launchable_extension(ext: &str) -> bool {
+    matches!(
+        ext.trim().to_ascii_lowercase().as_str(),
+        "dll"
+            | "sys"
+            | "ocx"
+            | "drv"
+            | "msi"
+            | "msp"
+            | "cab"
+            | "inf"
+            | "ini"
+            | "log"
+            | "tmp"
+            | "dat"
+            | "pdf"
+            | "txt"
+            | "doc"
+            | "docx"
+            | "rtf"
+            | "md"
+            | "html"
+            | "htm"
+            | "chm"
+            | "xml"
+            | "json"
+    )
+}
+
+/// Conservative filter for uninstallers, self-binaries, OEM promotional links,
+/// and non-interactive background update/IPC host binaries.
+pub fn is_excluded_target(target_path: &str) -> bool {
+    let norm = normalize_dedup_path(target_path);
+    if norm.is_empty() {
+        return true;
+    }
+    if norm.contains("\\online services\\") {
+        return true;
+    }
+    let file_name = Path::new(&norm)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if file_name.is_empty() {
+        return false;
+    }
+    if file_name == "deskfolder.exe"
+        || file_name == "uninstall.exe"
+        || file_name == "uninst.exe"
+        || file_name == "setup.exe"
+        || file_name == "install.exe"
+        || (file_name.starts_with("unins") && file_name.ends_with(".exe"))
+    {
+        return true;
+    }
+    if file_name.contains("nativemessagehost")
+        || file_name.contains("childsession.service.host")
+        || matches!(
+            file_name,
+            "ms-teamsupdate.exe"
+                | "onedrivefilelauncher.exe"
+                | "windowspackagemanagerserver.exe"
+                | "xboxpcappadminserver.exe"
+                | "licensemanagershellext.exe"
+                | "sdxhelper.exe"
+                | "msoadfsb.exe"
+                | "msoasb.exe"
+                | "msoxmled.exe"
+                | "skypeserver.exe"
+                | "iediagcmd.exe"
+                | "iediag.exe"
+                | "wabmig.exe"
+                | "cmmgr32.exe"
+                | "table30.exe"
+        )
+    {
+        return true;
+    }
+    false
+}
+
+/// Classify a discovered entry into `"app"` (primary user application) or
+/// `"system"` (administrative, SDK, accessibility, installer, or OS system utility).
+/// Nothing legitimate is discarded — `"system"` entries remain accessible via the picker toggle.
+pub fn classify_entry_category(
+    display_name: &str,
+    shortcut_path: Option<&str>,
+    target_path: &str,
+) -> &'static str {
+    let name_lower = display_name.trim().to_ascii_lowercase();
+    if name_lower == "administrative tools"
+        || name_lower.ends_with(" installer")
+        || name_lower.ends_with(" setup")
+    {
+        return "system";
+    }
+
+    if let Some(sc) = shortcut_path {
+        let sc_norm = normalize_dedup_path(sc);
+        if sc_norm.contains("\\administrative tools\\")
+            || sc_norm.contains("\\system tools\\")
+            || sc_norm.contains("\\windows kits\\")
+            || sc_norm.contains("\\accessibility\\")
+            || sc_norm.contains("\\maintenance\\")
+            || sc_norm.contains("\\visual studio tools\\")
+        {
+            return "system";
+        }
+    }
+
+    let target_norm = normalize_dedup_path(target_path);
+    if target_norm.contains("\\windows\\system32\\") || target_norm.contains("\\windows\\syswow64\\")
+    {
+        let file_name = Path::new(&target_norm)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let is_everyday_app = matches!(
+            file_name,
+            "notepad.exe"
+                | "mspaint.exe"
+                | "calc.exe"
+                | "snippingtool.exe"
+                | "mstsc.exe"
+                | "explorer.exe"
+        );
+        if !is_everyday_app {
+            return "system";
+        }
+    }
+
+    "app"
+}
+
+fn strip_arch_suffix(name: &str) -> (String, Option<&'static str>) {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for suffix in [" (x86)", " (32-bit)", " (wow)", " (wow64)"] {
+        if lower.ends_with(suffix) {
+            let base = trimmed[..trimmed.len() - suffix.len()].trim().to_ascii_lowercase();
+            return (base, Some("32"));
+        }
+    }
+    for suffix in [" (x64)", " (64-bit)", " (amd64)"] {
+        if lower.ends_with(suffix) {
+            let base = trimmed[..trimmed.len() - suffix.len()].trim().to_ascii_lowercase();
+            return (base, Some("64"));
+        }
+    }
+    (lower, None)
+}
+
+/// Demote 32-bit / WOW64 duplicate entries to `"system"` category when a matching
+/// 64-bit or primary counterpart is already discovered.
+pub fn demote_architecture_duplicates(entries: &mut [InstalledAppEntry]) {
+    let mut system32_exes: HashSet<String> = HashSet::new();
+    let mut primary_bases: HashSet<String> = HashSet::new();
+
+    for entry in entries.iter() {
+        let norm = normalize_dedup_path(&entry.path);
+        if norm.contains("\\windows\\system32\\") {
+            if let Some(fname) = Path::new(&norm).file_name().and_then(|s| s.to_str()) {
+                system32_exes.insert(fname.to_string());
+            }
+        }
+        let (base, arch) = strip_arch_suffix(&entry.name);
+        if arch != Some("32") && !base.is_empty() {
+            primary_bases.insert(base);
+        }
+    }
+
+    for entry in entries.iter_mut() {
+        let norm = normalize_dedup_path(&entry.path);
+        let is_syswow_dup = if norm.contains("\\windows\\syswow64\\") {
+            Path::new(&norm)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|f| system32_exes.contains(f))
+                .unwrap_or(false)
+        } else {
+            false
+        };
+
+        let (base, arch) = strip_arch_suffix(&entry.name);
+        let is_name_32_dup = arch == Some("32") && primary_bases.contains(&base);
+
+        if is_syswow_dup || is_name_32_dup {
+            entry.category = Some("system".to_string());
+        }
+    }
+}
+
+/// Conservatively format a raw executable filename stem when no `.lnk` display
+/// name or PE `FileDescription` metadata is available (e.g. `SnippingTool` -> `Snipping Tool`).
+pub fn humanize_exe_stem(stem: &str) -> String {
+    let trimmed = stem.trim();
+    if trimmed.is_empty() {
+        return "Application".to_string();
+    }
+    // Split CamelCase boundaries gently (e.g. SnippingTool -> Snipping Tool) without breaking acronyms like VSCode or PowerShell.
+    let mut out = String::with_capacity(trimmed.len() + 4);
+    let chars: Vec<char> = trimmed.chars().collect();
+    for i in 0..chars.len() {
+        let c = chars[i];
+        if i > 0 {
+            let prev = chars[i - 1];
+            let next_is_lower = chars.get(i + 1).map(|n| n.is_ascii_lowercase()).unwrap_or(false);
+            if c.is_ascii_uppercase() && prev.is_ascii_lowercase() && next_is_lower {
+                // Keep well-known brand CamelCase compounds intact.
+                let lower = trimmed.to_ascii_lowercase();
+                if lower != "powershell" && lower != "onenote" && lower != "powerpoint" && lower != "onedrive" && lower != "bitwarden" && lower != "gitoutbox" && lower != "diffpeek" && lower != "opencode" && lower != "yourctrl" && lower != "deskfolder" {
+                    out.push(' ');
+                }
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Read trustworthy `FileDescription` (or `ProductName`) from a Windows PE executable's
+/// embedded version info block. Returns `None` if unavailable or unhelpful.
+pub fn read_pe_friendly_name(path: &Path) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+        };
+
+        if !path.is_file() {
+            return None;
+        }
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if !ext.eq_ignore_ascii_case("exe") {
+            return None;
+        }
+
+        let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        unsafe {
+            let mut handle = 0u32;
+            let size = GetFileVersionInfoSizeW(PCWSTR::from_raw(wide_path.as_ptr()), Some(&mut handle));
+            if size == 0 || size > 4 * 1024 * 1024 {
+                return None;
+            }
+            let mut buffer = vec![0u8; size as usize];
+            if GetFileVersionInfoW(
+                PCWSTR::from_raw(wide_path.as_ptr()),
+                handle,
+                size,
+                buffer.as_mut_ptr() as *mut _,
+            )
+            .is_err()
+            {
+                return None;
+            }
+
+            // Collect candidate (lang, codepage) pairs from \VarFileInfo\Translation plus common defaults.
+            let mut lang_pairs: Vec<(u16, u16)> = Vec::new();
+            let trans_sub: Vec<u16> = "\\VarFileInfo\\Translation"
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            let mut trans_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            let mut trans_len = 0u32;
+            if VerQueryValueW(
+                buffer.as_ptr() as *const _,
+                PCWSTR::from_raw(trans_sub.as_ptr()),
+                &mut trans_ptr,
+                &mut trans_len,
+            )
+            .as_bool()
+                && !trans_ptr.is_null()
+                && trans_len >= 4
+            {
+                let count = (trans_len as usize) / 4;
+                let slice = std::slice::from_raw_parts(trans_ptr as *const u16, count * 2);
+                for chunk in slice.chunks_exact(2) {
+                    lang_pairs.push((chunk[0], chunk[1]));
+                }
+            }
+            for fallback in [(0x0409, 0x04B0), (0x0409, 0x04E4), (0x0409, 0x0000), (0x0000, 0x04B0)]
+            {
+                if !lang_pairs.contains(&fallback) {
+                    lang_pairs.push(fallback);
+                }
+            }
+
+            for field in ["FileDescription", "ProductName"] {
+                for &(lang, cp) in &lang_pairs {
+                    let query = format!("\\StringFileInfo\\{:04x}{:04x}\\{}", lang, cp, field);
+                    let query_w: Vec<u16> = query.encode_utf16().chain(Some(0)).collect();
+                    let mut val_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                    let mut val_len = 0u32;
+                    if VerQueryValueW(
+                        buffer.as_ptr() as *const _,
+                        PCWSTR::from_raw(query_w.as_ptr()),
+                        &mut val_ptr,
+                        &mut val_len,
+                    )
+                    .as_bool()
+                        && !val_ptr.is_null()
+                        && val_len > 0
+                    {
+                        let u16_slice =
+                            std::slice::from_raw_parts(val_ptr as *const u16, val_len as usize);
+                        let nul_pos = u16_slice
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(u16_slice.len());
+                        let raw = String::from_utf16_lossy(&u16_slice[..nul_pos])
+                            .trim()
+                            .to_string();
+                        if let Some(cleaned) = sanitize_pe_description(&raw) {
+                            return Some(cleaned);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+pub fn sanitize_pe_description(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 2 || trimmed.len() > 80 {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(".exe") || lower.ends_with(".dll") {
+        return None;
+    }
+    // Strip redundant trailing " Application" when prefix is already descriptive (e.g. "Microsoft Word Application").
+    if let Some(stripped) = trimmed.strip_suffix(" Application") {
+        let s = stripped.trim();
+        if s.len() >= 4 {
+            return Some(s.to_string());
+        }
+    }
+    Some(trimmed.to_string())
+}
+
+/// Derive a clean human-readable display name for any user-selected target path
+/// (used by the Custom Application form as well as App Paths discovery).
+pub fn resolve_display_name_for_path(raw_path: &str) -> Option<String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if ext == "lnk" || ext == "url" {
+        return p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+
+    if ext == "exe" {
+        if let Some(pe_name) = read_pe_friendly_name(p) {
+            return Some(pe_name);
+        }
+    }
+
+    p.file_stem()
+        .and_then(|s| s.to_str())
+        .map(humanize_exe_stem)
+        .filter(|s| !s.is_empty())
+}
+
 /// Scan Windows Start Menu and Desktop shortcuts for installed applications with extracted icons.
 /// Also parses `.url` internet shortcuts and reads registry App Paths entries.
-/// NOTE (v0.2.0): UWP/Store apps are NOT enumerated — document gap, manual .exe add only.
+/// NOTE: Microsoft Store / UWP `shell:AppsFolder` packages without `.lnk` or `App Paths` entries
+/// are not enumerated in this phase (documented for future shell expansion).
 pub fn scan_installed_apps(app: &AppHandle) -> Vec<InstalledAppEntry> {
     let mut results: Vec<InstalledAppEntry> = Vec::new();
     let mut seen_paths: HashSet<String> = HashSet::new();
@@ -182,7 +593,11 @@ pub fn scan_installed_apps(app: &AppHandle) -> Vec<InstalledAppEntry> {
 
     // 1. ProgramData Start Menu
     if let Ok(program_data) = std::env::var("ProgramData") {
-        let p = PathBuf::from(program_data).join("Microsoft").join("Windows").join("Start Menu").join("Programs");
+        let p = PathBuf::from(program_data)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs");
         if p.exists() {
             search_roots.push(p);
         }
@@ -190,14 +605,22 @@ pub fn scan_installed_apps(app: &AppHandle) -> Vec<InstalledAppEntry> {
 
     // 2. User AppData Start Menu
     if let Ok(app_data) = std::env::var("APPDATA") {
-        let p = PathBuf::from(app_data).join("Microsoft").join("Windows").join("Start Menu").join("Programs");
+        let p = PathBuf::from(app_data)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs");
         if p.exists() {
             search_roots.push(p);
         }
     }
 
-    // 3. Desktop Shortcuts (User & Public)
-    if let Ok(user_profile) = std::env::var("USERPROFILE") {
+    // 3. Desktop Shortcuts (User — handles OneDrive-redirected Desktop via known-folder API — & Public)
+    if let Ok(desk) = crate::shortcut::desktop_dir(app) {
+        if desk.exists() {
+            search_roots.push(desk);
+        }
+    } else if let Ok(user_profile) = std::env::var("USERPROFILE") {
         let p = PathBuf::from(user_profile).join("Desktop");
         if p.exists() {
             search_roots.push(p);
@@ -216,15 +639,17 @@ pub fn scan_installed_apps(app: &AppHandle) -> Vec<InstalledAppEntry> {
 
     collect_app_paths(app, &mut results, &mut seen_paths);
 
-    // Sort alphabetically by name
-    results.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    demote_architecture_duplicates(&mut results);
+
+    // Sort alphabetically by display name (case-insensitive)
+    results.sort_by_key(|a| a.name.to_lowercase());
     results
 }
 
 /// Whole-word junk check: split stem on non-alphanumeric and match exact tokens
 /// (so "DevTools"/"Helper" survive), plus prefix match for uninstall* and
-/// phrase match for "release notes"/"web site".
-fn is_junk_shortcut(lower_stem: &str) -> bool {
+/// phrase match for promotional/documentation links.
+pub fn is_junk_shortcut(lower_stem: &str) -> bool {
     let s = lower_stem.trim();
     if s == "deskfolder" {
         return true;
@@ -232,7 +657,12 @@ fn is_junk_shortcut(lower_stem: &str) -> bool {
     if s.starts_with("uninstall") || s.starts_with("install ") {
         return true;
     }
-    if s.contains("release notes") || s.contains("web site") {
+    if s.contains("release notes")
+        || s.contains("web site")
+        || s.contains("on the web")
+        || s.contains("support center")
+        || s.ends_with(" offers")
+    {
         return true;
     }
     const BLOCK: &[&str] = &[
@@ -248,7 +678,8 @@ fn is_junk_shortcut(lower_stem: &str) -> bool {
         "manual",
         "guide",
         "guides",
-        "tools",
+        "faq",
+        "faqs",
         "feedback",
         "diagnostic",
         "diagnostics",
@@ -279,17 +710,20 @@ fn push_entry(
     name: &str,
     target_str: String,
     icon_source_path: &str,
+    category: &str,
 ) {
-    if seen_paths.contains(&target_str) {
+    let key = normalize_dedup_path(&target_str);
+    if key.is_empty() || seen_paths.contains(&key) {
         return;
     }
-    seen_paths.insert(target_str.clone());
+    seen_paths.insert(key);
     // Best-effort icon; .url targets / missing files yield None.
     let icon = crate::icons::extract_icon(app, icon_source_path).ok();
     results.push(InstalledAppEntry {
         name: name.to_string(),
         path: target_str,
         icon,
+        category: Some(category.to_string()),
     });
 }
 
@@ -307,6 +741,16 @@ fn collect_lnk_files(
             dir.display(),
             n
         );
+        return;
+    }
+
+    // Skip Windows Startup folder so background login hooks are not listed as apps.
+    if dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.eq_ignore_ascii_case("Startup"))
+        .unwrap_or(false)
+    {
         return;
     }
 
@@ -338,63 +782,81 @@ fn collect_lnk_files(
             }
 
             let lnk_path_str = p.to_string_lossy().to_string();
-            if seen_paths.contains(&lnk_path_str) {
+            let lnk_key = normalize_dedup_path(&lnk_path_str);
+            if seen_paths.contains(&lnk_key) {
                 continue;
             }
 
             if is_url {
-                // `.url` internet shortcut: path = URL string.
+                // `.url` internet shortcut: include Steam/Epic game launchers or web apps, skip pure web docs already filtered above.
                 if let Some(url) = parse_url_file(&p) {
                     if url.starts_with("http://") || url.starts_with("https://") {
-                        seen_paths.insert(lnk_path_str.clone());
-                        push_entry(app, results, seen_paths, file_stem, url, &lnk_path_str);
+                        seen_paths.insert(lnk_key);
+                        let cat = classify_entry_category(file_stem, Some(&lnk_path_str), &url);
+                        push_entry(app, results, seen_paths, file_stem, url, &lnk_path_str, cat);
                     }
                 }
                 continue;
             }
 
-            // Check shortcut target (Windows): prefer resolved exe path.
-            #[cfg(windows)]
-            if let Some(target) = crate::icons::resolve_shortcut_target(&p) {
-                if target.is_dir() {
+            // Skip DeskFolder's own generated folder shortcuts on the Desktop.
+            if crate::shortcut::is_deskfolder_shortcut_file(&p) {
+                continue;
+            }
+
+            match crate::icons::inspect_shortcut_target(&p) {
+                crate::icons::ShortcutTargetResolution::Missing(_) => {
+                    // Broken shortcut whose concrete target was uninstalled or moved — skip.
                     continue;
                 }
-                if let Some(target_ext) = target.extension().and_then(|e| e.to_str()) {
-                    let t_ext = target_ext.to_lowercase();
-                    if t_ext == "pdf" || t_ext == "txt" || t_ext == "doc" || t_ext == "docx" || t_ext == "html" || t_ext == "htm" || t_ext == "chm" {
+                crate::icons::ShortcutTargetResolution::Exists(target) => {
+                    if target.is_dir() {
                         continue;
                     }
+                    if let Some(target_ext) = target.extension().and_then(|e| e.to_str()) {
+                        if is_non_launchable_extension(target_ext) {
+                            continue;
+                        }
+                    }
+
+                    let target_str = target.to_string_lossy().to_string();
+                    if is_excluded_target(&target_str) {
+                        continue;
+                    }
+
+                    seen_paths.insert(lnk_key);
+                    let cat = classify_entry_category(file_stem, Some(&lnk_path_str), &target_str);
+                    push_entry(
+                        app,
+                        results,
+                        seen_paths,
+                        file_stem,
+                        target_str,
+                        &lnk_path_str,
+                        cat,
+                    );
                 }
-
-                let target_str = target.to_string_lossy().to_string();
-                let target_lower = target_str.to_lowercase();
-
-                if target_lower.contains("deskfolder.exe") || target_lower.contains("uninstall.exe") {
-                    continue;
+                crate::icons::ShortcutTargetResolution::Unresolved => {
+                    // Shell / MSI advertised shortcut without a plain filesystem GetPath (e.g. File Explorer, Control Panel).
+                    let cat =
+                        classify_entry_category(file_stem, Some(&lnk_path_str), &lnk_path_str);
+                    push_entry(
+                        app,
+                        results,
+                        seen_paths,
+                        file_stem,
+                        lnk_path_str.clone(),
+                        &lnk_path_str,
+                        cat,
+                    );
                 }
-
-                seen_paths.insert(lnk_path_str.clone());
-                // Target-path dedup only (no name-stem dedup so "Tools" vs "DevTools" coexist).
-                push_entry(app, results, seen_paths, file_stem, target_str, &lnk_path_str);
-                continue;
             }
-
-            // Fallback: list the .lnk itself (non-Windows, or unresolvable target).
-            // push_entry dedups + inserts, so no pre-insert here.
-            push_entry(
-                app,
-                results,
-                seen_paths,
-                file_stem,
-                lnk_path_str.clone(),
-                &lnk_path_str,
-            );
         }
     }
 }
 
 /// Read `SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\*.exe` default
-/// values (HKLM + HKCU); include entries whose file exists. No-op off Windows.
+/// values (HKLM + HKCU); include launchable entries whose file exists. No-op off Windows.
 #[cfg(windows)]
 fn collect_app_paths(
     app: &AppHandle,
@@ -403,8 +865,8 @@ fn collect_app_paths(
 ) {
     use windows::core::{w, PWSTR};
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY,
-        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_VALUE_TYPE,
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+        HKEY_LOCAL_MACHINE, KEY_READ, REG_VALUE_TYPE,
     };
 
     for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
@@ -488,21 +950,47 @@ fn collect_app_paths(
                     .trim()
                     .to_string();
                 if exe.is_empty() || exe.contains('%') {
-                    continue; // unexpanded env var; skip without new dep
+                    continue;
                 }
                 let exe_path = Path::new(&exe);
                 if !exe_path.is_file() {
                     continue;
                 }
-                let stem = exe_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(&sub);
-                if seen_paths.contains(&exe) {
+                if let Some(ext) = exe_path.extension().and_then(|e| e.to_str()) {
+                    if is_non_launchable_extension(ext) {
+                        continue;
+                    }
+                }
+                if is_excluded_target(&exe) {
                     continue;
                 }
+                let dedup_key = normalize_dedup_path(&exe);
+                if seen_paths.contains(&dedup_key) {
+                    continue;
+                }
+
+                let friendly_name = read_pe_friendly_name(exe_path).unwrap_or_else(|| {
+                    let stem = exe_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&sub);
+                    humanize_exe_stem(stem)
+                });
+                if is_junk_shortcut(&friendly_name.to_ascii_lowercase()) {
+                    continue;
+                }
+
+                let cat = classify_entry_category(&friendly_name, None, &exe);
                 let icon_src = exe_path.to_string_lossy().to_string();
-                push_entry(app, results, seen_paths, stem.trim(), exe.clone(), &icon_src);
+                push_entry(
+                    app,
+                    results,
+                    seen_paths,
+                    &friendly_name,
+                    exe.clone(),
+                    &icon_src,
+                    cat,
+                );
             }
             let _ = RegCloseKey(hkey);
         }

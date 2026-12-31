@@ -2,31 +2,28 @@
 
 ## Supported Versions
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 0.2.x   | :white_check_mark: |
-| 0.1.x   | :x:                |
+| Version | Supported |
+|---|---|
+| `0.3.x` | Yes |
+| `0.2.x` | No (upgrade to `0.3.0`) |
+| `0.1.x` | No |
 
-## Supported OS
+## Supported Platform
 
-| OS                        | Supported          |
-| ------------------------- | ------------------ |
-| Windows 11 build 22000+   | :white_check_mark: |
-| Windows 10 and older      | :x:                |
+- **Windows 11 x64** (primary target, build `22000+`)
+- **Windows 10 x64** (best-effort; WebView2 Runtime `>= 110.0.1531.0` required)
 
-## Updates
+## Updates & Integrity
 
-No auto-updater ships in 0.2.0. Check [GitHub Releases](https://github.com/i-ayushsingh/Deskfolder/releases) manually for security fixes; installers are unsigned — verify against `SHA256SUMS.txt`.
+DeskFolder does not include an automatic updater. Download updates manually from [GitHub Releases](https://github.com/i-ayushsingh/Deskfolder/releases). Production installers are currently unsigned — verify downloaded files against `SHA256SUMS.txt` on the release page before running.
 
 ## Reporting a Vulnerability
 
-If you discover a security vulnerability in DeskFolder, please **do not open a public issue**.
+Please **do not** open a public issue for security vulnerabilities.
 
-Instead, please report security concerns directly via GitHub Private Vulnerability Reporting on the [DeskFolder repository](https://github.com/i-ayushsingh/Deskfolder/security/advisories/new) or contact the maintainer at [github.com/i-ayushsingh](https://github.com/i-ayushsingh).
+Instead, contact the maintainer privately via the repository's [GitHub profile](https://github.com/i-ayushsingh) or GitHub's security advisory flow if enabled on the repository.
 
 Please include:
-- A description of the vulnerability and its potential impact.
-- Clear reproduction steps or proof of concept.
-- Your recommended remediation (if any).
-
-We will acknowledge your report promptly and work on a fix before public disclosure.
+- A concise description of the issue and its impact.
+- Minimal reproduction steps or proof of concept.
+- Any suggested fix (optional).

@@ -21,7 +21,6 @@ import {
   Calendar,
   Camera,
   Image as ImageIcon,
-  Video,
   Folder,
   Archive,
   Settings,

@@ -109,24 +109,69 @@ pub fn open_folder(
     state.open_folder(&app, &folder_id, None)
 }
 
-/// Close and hide the calling overlay window, clearing the open debounce
-/// so an immediate deliberate reopen works right away.
+/// Close and hide the calling overlay window if `open_seq` matches the active
+/// session. Prevents stale exit-animation callbacks from hiding or stripping
+/// `WS_EX_TOPMOST` from a newly opened folder session.
 #[tauri::command]
-pub fn close_overlay(window: Window, state: State<'_, AppState>) -> Result<(), String> {
-    state.clear_open_debounce();
+pub fn close_overlay(
+    app: AppHandle,
+    window: Window,
+    state: State<'_, AppState>,
+    open_seq: Option<u64>,
+) -> Result<(), String> {
+    let _op_guard = state
+        .overlay_op_mutex
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let cur_seq = state.current_open_seq();
+    if !state.try_close_session(open_seq) {
+        return Ok(());
+    }
+    if let Some(overlay) = app.get_webview_window(window.label()) {
+        return state.hide_overlay_native(&app, &overlay, cur_seq);
+    }
+    crate::hook::notify_overlay_hidden(cur_seq);
+    let _ = window.set_always_on_top(false);
     window
         .hide()
         .map_err(|e| format!("hide overlay failed: {}", e))?;
     Ok(())
 }
 
-/// Show the settings / dashboard window.
+/// Adapt the open overlay window's bounds when Search or Edit Mode toggles.
+/// Ignores stale requests belonging to a previous `open_seq` or different folder.
+#[tauri::command]
+pub fn resize_overlay(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    folder_id: String,
+    search_visible: bool,
+    edit_mode: bool,
+    open_seq: Option<u64>,
+) -> Result<Option<crate::monitor::LayoutDimensions>, String> {
+    state.resize_active_overlay(&app, &folder_id, search_visible, edit_mode, open_seq)
+}
+
+/// Broadcast updated UI preferences (theme, motion) to all DeskFolder windows.
+#[tauri::command]
+pub fn broadcast_preferences(
+    app: AppHandle,
+    theme: String,
+    motion: String,
+) -> Result<(), String> {
+    #[derive(serde::Serialize, Clone)]
+    struct PrefsPayload {
+        theme: String,
+        motion: String,
+    }
+    let _ = app.emit("preferences-updated", PrefsPayload { theme, motion });
+    Ok(())
+}
+
+/// Show (or recreate) the settings / dashboard window and bring it to foreground.
 #[tauri::command]
 pub fn show_dashboard(app: AppHandle) -> Result<(), String> {
-    if let Some(win) = app.get_webview_window("main") {
-        win.show().map_err(|e| format!("show dashboard: {}", e))?;
-        win.set_focus().map_err(|e| format!("focus dashboard: {}", e))?;
-    }
+    crate::state::ensure_and_show_dashboard(&app)?;
     Ok(())
 }
 
@@ -150,40 +195,82 @@ pub fn minimize_dashboard(app: AppHandle) -> Result<(), String> {
 
 /// Toggle maximize / unmaximize for the dashboard window.
 #[tauri::command]
-pub fn toggle_maximize_dashboard(app: AppHandle) -> Result<(), String> {
+pub fn toggle_maximize_dashboard(app: AppHandle) -> Result<bool, String> {
     if let Some(win) = app.get_webview_window("main") {
         let is_max = win.is_maximized().unwrap_or(false);
         if is_max {
             win.unmaximize().map_err(|e| format!("unmaximize dashboard: {}", e))?;
+            return Ok(false);
         } else {
             win.maximize().map_err(|e| format!("maximize dashboard: {}", e))?;
+            return Ok(true);
         }
     }
+    Ok(false)
+}
+
+/// Query whether the management dashboard window is currently maximized.
+#[tauri::command]
+pub fn is_dashboard_maximized(app: AppHandle) -> Result<bool, String> {
+    if let Some(win) = app.get_webview_window("main") {
+        return Ok(win.is_maximized().unwrap_or(false));
+    }
+    Ok(false)
+}
+
+/// Query whether the desktop single-click hook is currently paused.
+#[tauri::command]
+pub fn get_hook_paused() -> Result<bool, String> {
+    Ok(crate::hook::is_hook_paused())
+}
+
+/// Pause or resume the desktop single-click hook, keeping the system tray in sync.
+#[tauri::command]
+pub fn set_hook_paused(app: AppHandle, paused: bool) -> Result<(), String> {
+    crate::tray::set_hook_paused_synced(&app, paused);
     Ok(())
 }
 
-/// Show dashboard and open editor modal for a specific folder.
+/// Resolve a clean human-readable display name for an executable or shortcut path.
 #[tauri::command]
-pub fn edit_folder_in_dashboard(app: AppHandle, folder_id: String) -> Result<(), String> {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
-        let _ = win.emit("open-edit-folder", folder_id);
-    }
+pub fn resolve_target_name(path: String) -> Result<Option<String>, String> {
+    Ok(crate::system::resolve_display_name_for_path(&path))
+}
+
+/// Dismiss overlay, restore/recreate dashboard, and navigate directly to folder editor.
+#[tauri::command]
+pub fn edit_folder_in_dashboard(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    folder_id: String,
+) -> Result<(), String> {
+    state.dismiss_overlay_for_navigation(&app);
+    state.set_pending_dashboard_nav("edit", folder_id.clone());
+    let win = crate::state::ensure_and_show_dashboard(&app)?;
+    let _ = win.emit("open-edit-folder", folder_id);
     Ok(())
 }
 
-/// Show dashboard and open add app dialog for a specific folder.
+/// Dismiss overlay, restore/recreate dashboard, navigate to folder editor, and open Add applications dialog.
 #[tauri::command]
-pub fn add_app_in_dashboard(app: AppHandle, folder_id: String) -> Result<(), String> {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
-        let _ = win.emit("open-add-app-folder", folder_id);
-    }
+pub fn add_app_in_dashboard(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    folder_id: String,
+) -> Result<(), String> {
+    state.dismiss_overlay_for_navigation(&app);
+    state.set_pending_dashboard_nav("add_app", folder_id.clone());
+    let win = crate::state::ensure_and_show_dashboard(&app)?;
+    let _ = win.emit("open-add-app-folder", folder_id);
     Ok(())
+}
+
+/// Atomically consume any pending management-window navigation request.
+#[tauri::command]
+pub fn take_pending_dashboard_nav(
+    state: State<'_, AppState>,
+) -> Result<Option<crate::state::PendingDashboardNav>, String> {
+    Ok(state.take_pending_dashboard_nav())
 }
 
 /// Save or update an entire folder (including apps, customization, name, icons).
@@ -241,8 +328,8 @@ pub fn reveal_in_explorer(path: String) -> Result<(), String> {
     if path.len() > 32767 {
         return Err("reveal_in_explorer: path too long".to_string());
     }
-    if path.contains('\0') {
-        return Err("reveal_in_explorer: path contains NUL".to_string());
+    if path.contains('\0') || path.chars().any(|c| c.is_control()) {
+        return Err("reveal_in_explorer: path contains invalid control characters".to_string());
     }
     #[cfg(windows)]
     {
@@ -336,9 +423,15 @@ pub fn launch_app(
 ) -> Result<(), String> {
     let result = launcher::launch_app(&path, arguments.as_deref(), working_dir.as_deref());
     // Record MRU timestamp only after a successful launch (never on failure).
-    if result.is_ok() {
-        if let (Some(fid), Some(aid)) = (folder_id.as_ref(), app_id.as_ref()) {
-            state.record_app_launch(&app, fid, aid);
+    match &result {
+        Ok(()) => {
+            if let (Some(fid), Some(aid)) = (folder_id.as_ref(), app_id.as_ref()) {
+                state.record_app_launch(&app, fid, aid);
+            }
+        }
+        Err(err) => {
+            // Log error category only — never log user arguments.
+            config::log_diag(&app, "launch_failed", err);
         }
     }
     result
@@ -359,11 +452,8 @@ pub fn export_config(
     state: State<'_, AppState>,
     destination_path: String,
 ) -> Result<(), String> {
-    if destination_path.is_empty() {
-        return Err("export_config: empty destination path".to_string());
-    }
-    if destination_path.contains('\0') {
-        return Err("export_config: destination contains NUL".to_string());
+    if destination_path.is_empty() || destination_path.chars().any(|c| c.is_control()) {
+        return Err("export_config: invalid destination path".to_string());
     }
     if !destination_path.to_ascii_lowercase().ends_with(".json") {
         return Err("export_config: destination must end with .json".to_string());
@@ -394,25 +484,50 @@ pub fn import_config(
     if imported.folders.len() > 100 || total_apps > 2000 {
         return Err("import_config: config exceeds caps (max 100 folders / 2000 apps)".to_string());
     }
-    // Sanitize: regen non-UUID ids, strip untrusted shortcut paths, reset missing flags.
-    for folder in imported.folders.values_mut() {
-        if Uuid::parse_str(&folder.id).is_err() {
-            folder.id = Uuid::new_v4().to_string();
-        }
+    // Sanitize: regen non-UUID ids, remap folder_order, strip untrusted shortcut/icon paths, reset missing flags.
+    let mut id_remap: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut remapped_folders: std::collections::HashMap<String, Folder> = std::collections::HashMap::new();
+    for (orig_key, mut folder) in imported.folders.into_iter() {
+        let new_id = if Uuid::parse_str(&folder.id).is_err() {
+            Uuid::new_v4().to_string()
+        } else {
+            folder.id.clone()
+        };
+        id_remap.insert(orig_key, new_id.clone());
+        id_remap.insert(folder.id.clone(), new_id.clone());
+        folder.id = new_id.clone();
         folder.shortcut_path = None;
         folder.shortcut_status = None;
+        folder.custom_icon_path = None;
         for app_entry in folder.apps.iter_mut() {
             if Uuid::parse_str(&app_entry.id).is_err() {
                 app_entry.id = Uuid::new_v4().to_string();
             }
             app_entry.missing = !launcher::validate_target(&app_entry.path);
         }
+        remapped_folders.insert(new_id, folder);
     }
+    imported.folders = remapped_folders;
+    if let Some(order) = imported.folder_order.as_mut() {
+        let mut seen = std::collections::HashSet::new();
+        *order = order
+            .iter()
+            .filter_map(|old| id_remap.get(old).cloned())
+            .filter(|id| imported.folders.contains_key(id) && seen.insert(id.clone()))
+            .collect();
+    }
+    config::sanitize_config(&mut imported);
     // Reconcile desktop shortcuts for all imported folders (Fix B8)
     for folder in imported.folders.values_mut() {
-        if let Ok(sc_path) = crate::shortcut::create_or_update(&app, folder) {
-            folder.shortcut_path = Some(sc_path.to_string_lossy().to_string());
-            folder.shortcut_status = Some("ok".to_string());
+        match crate::shortcut::create_or_update(&app, folder) {
+            Ok(sc_path) => {
+                folder.shortcut_path = Some(sc_path.to_string_lossy().to_string());
+                folder.shortcut_status = Some("ok".to_string());
+            }
+            Err(e) => {
+                folder.shortcut_status = Some("error".to_string());
+                config::log_diag(&app, "import_shortcut_failed", &e);
+            }
         }
     }
     state.persist_and_broadcast(&app, imported.clone())?;
@@ -427,24 +542,37 @@ pub fn overlay_ready(app: AppHandle, window: Window, state: State<'_, AppState>)
     Ok(())
 }
 
-/// Exit the entire DeskFolder process.
+/// Exit the entire DeskFolder process completely.
 #[tauri::command]
 pub fn quit_app(app: AppHandle) -> Result<(), String> {
+    crate::state::mark_app_quitting();
     crate::hook::shutdown_hook();
+    crate::tray::remove_tray(&app);
     app.exit(0);
     Ok(())
 }
 
-/// Get whether Windows autostart at sign-in is enabled (default OFF).
+/// Get whether Windows autostart at sign-in is enabled.
 #[tauri::command]
 pub fn get_autostart() -> Result<bool, String> {
     Ok(crate::system::get_autostart_enabled())
 }
 
-/// Enable or disable Windows autostart at sign-in (starts with `--background`).
+/// Enable or disable Windows autostart at sign-in (starts with `--background`)
+/// and persist the user's explicit preference so future launches respect it.
 #[tauri::command]
-pub fn set_autostart(enabled: bool) -> Result<(), String> {
-    crate::system::set_autostart_enabled(enabled)
+pub fn set_autostart(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<(), String> {
+    crate::system::set_autostart_enabled(enabled)?;
+    let _ = state.mutate_config(&app, |cfg| {
+        cfg.autostart_configured = Some(true);
+        cfg.autostart_enabled = Some(enabled);
+        Ok(())
+    });
+    Ok(())
 }
 
 /// Retrieve any config/backup recovery warning message recorded at startup.
@@ -456,6 +584,57 @@ pub fn get_recovery_warning(state: State<'_, AppState>) -> Result<Option<String>
 /// Dismiss the startup config/backup recovery warning banner.
 #[tauri::command]
 pub fn dismiss_recovery_warning(state: State<'_, AppState>) -> Result<(), String> {
+    state.dismiss_recovery_warning();
+    Ok(())
+}
+
+/// Open the DeskFolder configuration directory in File Explorer.
+#[tauri::command]
+pub fn open_config_dir(app: AppHandle) -> Result<(), String> {
+    let dir = config::app_data_dir(&app)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        Command::new("explorer")
+            .arg(dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Failed to open config folder: {}", e))?;
+    }
+    Ok(())
+}
+
+/// Export the raw on-disk `folders.json` file (even if malformed) without parsing or modifying it.
+#[tauri::command]
+pub fn export_raw_config(app: AppHandle, destination_path: String) -> Result<(), String> {
+    if destination_path.is_empty() || destination_path.chars().any(|c| c.is_control()) {
+        return Err("export_raw_config: invalid destination path".to_string());
+    }
+    if !destination_path.to_ascii_lowercase().ends_with(".json") {
+        return Err("export_raw_config: destination must end with .json".to_string());
+    }
+    let src = config::config_path(&app)?;
+    if !src.exists() {
+        return Err("No configuration file exists to export.".to_string());
+    }
+    std::fs::copy(&src, &destination_path)
+        .map_err(|e| format!("Failed to export raw config: {}", e))?;
+    Ok(())
+}
+
+/// Explicitly reset configuration to empty after preserving any existing files as `.corrupt.*` backups.
+#[tauri::command]
+pub fn reset_config_with_backup(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let path = config::config_path(&app)?;
+    let backup_path = config::backup_config_path(&app)?;
+    let _ = config::preserve_corrupt_files(&path, &backup_path);
+    let empty = FoldersConfig::default();
+    state.persist_and_broadcast(&app, empty)?;
     state.dismiss_recovery_warning();
     Ok(())
 }

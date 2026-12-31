@@ -94,6 +94,15 @@ pub struct FoldersConfig {
     /// Custom ordering of folder IDs for dashboard display
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "folderOrder")]
     pub folder_order: Option<Vec<String>>,
+    /// Persisted marker indicating first-ever normal launch onboarding has completed.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "onboardingCompleted")]
+    pub onboarding_completed: Option<bool>,
+    /// Persisted marker indicating whether the default Windows startup policy has been applied.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "autostartConfigured")]
+    pub autostart_configured: Option<bool>,
+    /// Persisted user preference for Start with Windows (default true on fresh installs).
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "autostartEnabled")]
+    pub autostart_enabled: Option<bool>,
 }
 
 impl Default for FoldersConfig {
@@ -102,6 +111,9 @@ impl Default for FoldersConfig {
             version: 2,
             folders: HashMap::new(),
             folder_order: None,
+            onboarding_completed: None,
+            autostart_configured: None,
+            autostart_enabled: None,
         }
     }
 }
@@ -111,10 +123,15 @@ impl Default for FoldersConfig {
 pub struct OpenFolderPayload {
     pub folder: Folder,
     pub layout: crate::monitor::LayoutDimensions,
-    /// Target overlay window label (`overlay-<folder_id>`). Each overlay
-    /// window only renders payloads addressed to its own label so multiple
-    /// folders can stay open at once.
+    /// Target overlay window label (`overlay`).
     pub window_label: String,
+    /// Monotonic sequence number so the reusable WebView resets transient UI
+    /// state cleanly on every deliberate open without resetting on live edits.
+    #[serde(default)]
+    pub open_seq: u64,
+    /// Presentation density: `"default"` (desktop) or `"compact"` (taskbar flyout).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub density: Option<String>,
 }
 
 /// Payload sent to frontend when opening the desktop right-click menu.

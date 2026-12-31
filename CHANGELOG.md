@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.3.0] - 2027-01-01
+
+### ✨ Added
+- **Native taskbar folder integration**: Pinned DeskFolder shortcuts open directly above their taskbar button (supporting bottom and other taskbar edges, multi-monitor, mixed-DPI, and auto-hide taskbars) with per-folder `AppUserModelID` (`com.deskfolder.desktop.folder.<folder_id>`), toggle dismissal, and instant switching between pinned folders.
+- **Compact taskbar floating folder layout**: Taskbar-launched folders automatically use a compact layout density (`32 px` icons, tighter tiles, spacing, and chrome) while keeping desktop folders unchanged and sharing the same folder configuration.
+- **Clear background, tray, and quit lifecycle**: Separate **Close tray (keep folders active)** and **Quit DeskFolder completely** tray actions, plus `--quit` CLI support. Fresh installations default to **Start with Windows** enabled and open the management window only on first launch; subsequent normal launches start in the tray.
+- **Ownership-verified uninstall cleanup**: Full uninstallation runs `--cleanup-uninstall` (skipped during upgrades) to remove DeskFolder-owned desktop shortcuts (User and Public Desktop), temporary artifacts, and startup registration, reporting clearly if Windows requires manual unpinning of a taskbar shortcut.
+- **Bounded local diagnostics**: Rotating `deskfolder.diag.log` (capped at 64 KB) for configuration, shortcut, launch, and lifecycle errors with no telemetry or network requests.
+
+### 🔧 Changed
+- **Simplified floating folder**: Removed the floating folder pin feature and dedicated global Enter/Space app-launch shortcuts; reduced the overflow menu to exactly **Add application…**, **Edit grid**, and **Close**.
+- **Single-executable lazy background runtime**: Neither the management window nor the overlay WebView2 window is created on fresh background startup. A dormant 45-second idle reaper destroys the overlay WebView2 window after inactivity.
+- **Repository & documentation structure**: Reorganized branding and screenshots into `assets/`, user/developer/design guides into `docs/`, and archived historical reports under `docs/archive/`.
+- **Dependency cleanup**: Removed unused `@tauri-apps/plugin-os` and `@tauri-apps/plugin-shell` packages.
+- **CI & release workflows**: Updated GitHub Actions CI to run `tsc --noEmit`, `vite build`, `cargo test --lib --locked`, and `cargo clippy --lib --no-deps --locked`; updated release workflow to validate tag versions, verify no QA markers, generate `SHA256SUMS.txt`, and create a draft release.
+
+### 🐛 Fixed
+- **Desktop right-click conflicts & leaked state**: Paired press/release tracking in the low-level mouse hook prevents Explorer's desktop context menu from colliding with DeskFolder's menu and prevents right-click state from leaking into subsequent left-clicks.
+- **Ghost shadows & bottom shadow strip**: Removed duplicated/detached menu shadows and the dark translucent strip beneath floating folders.
+- **Floating folder foreground dismissal**: Event-driven `EVENT_SYSTEM_FOREGROUND` handling dismisses folders when switching apps (Alt+Tab or clicking external windows).
+- **Add application & tray restoration**: Fixed **Add application…** navigation from the floating folder and reliable management-window restoration/recreation from the system tray and single-instance launches.
+- **Cold-start positioning & hangs**: Captured activation context early and eliminated main-thread blocking when launching folders from a fully terminated state.
+- **Uninstaller branding**: Configured `uninstallerIcon` (`icons/icon.ico`, 6-frame 32bpp ICO) so the NSIS uninstaller matches the DeskFolder app icon.
+- **Launch validation & resource safety**: Rejected raw control characters before trimming in `launch_app`, guarded `PrivateExtractIconsW` against over-length paths, fixed a GDI bitmap handle leak on mask overflow, and cancelled pending overlay idle release when closing the tray.
+
+### ⚡ Performance
+- **Faster hot paths & lower idle footprint**: Stack-buffer Win32 window-class checks in the mouse hook, 256-entry in-memory icon cache with throttled cache pruning, narrowed Zustand selectors, `React.memo(AppIcon)`, and release profile tuning (`lto = "thin"`, `codegen-units = 1`, `strip = true`).
+
+### 🔒 Security & Reliability
+- **Hardened configuration persistence & recovery**: Bounded `.corrupt.*` recovery backups (max 5), rejection of future config schema versions without destructive overwrites, `MoveFileExW` lock retries, `sanitize_config` validation, and tightened IPC validation.
+- **Dependency & privacy hygiene**: Updated transitive Rust dependencies (`plist 1.11.1` / `quick-xml 0.43.0`, `serde_json 1.0.158`, `url 2.5.9`, `cookie 0.18.4`, `tokio 1.54.2`) to resolve all 10 reported RustSec advisories (`cargo audit` reports 0 vulnerabilities), and scrubbed local usernames from mock paths and release build path metadata.
+- **Code quality**: Cleaned up straightforward Clippy warnings across `config.rs`, `shortcut.rs`, `state.rs`, `system.rs`, and `lib.rs`.
+
+---
+
 ## [0.2.1] - 2026-12-30
 
 ### 🔧 Fixed

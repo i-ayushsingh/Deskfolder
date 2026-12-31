@@ -3,24 +3,122 @@
 @tailwind utilities;
 
 /* ============================================================
-   DeskFolder — Fluent Dark theme globals
+   DeskFolder — Semantic Theme & Windows Utility Design Tokens
    ============================================================ */
 
-:root {
+:root,
+html.dark {
   color-scheme: dark;
+
+  --df-bg-window: #181818;
+  --df-bg-surface: #202020;
+  --df-bg-subtle: #242424;
+  --df-bg-control: #272727;
+  --df-bg-control-hover: #2f2f2f;
+  --df-bg-floating: #252525;
+  --df-bg-hover: #292929;
+  --df-bg-pressed: #303030;
+  --df-bg-selected: rgba(76, 194, 255, 0.13);
+
+  --df-border-subtle: #2d2d2d;
+  --df-border-strong: #383838;
+
+  --df-text-primary: #f2f2f2;
+  --df-text-secondary: #a7a7a7;
+  --df-text-muted: #858585;
+
+  --df-accent: #4cc2ff;
+  --df-accent-hover: #63cbff;
+  --df-accent-pressed: #38b3f2;
+  --df-accent-fg: #0f1419;
+  --df-accent-subtle: rgba(76, 194, 255, 0.14);
+
+  --df-warning: #f2c94c;
+  --df-warning-bg: rgba(242, 201, 76, 0.10);
+  --df-warning-border: rgba(242, 201, 76, 0.32);
+
+  --df-danger: #ff8a8a;
+  --df-danger-bg: rgba(255, 138, 138, 0.10);
+  --df-danger-border: rgba(255, 138, 138, 0.32);
+
+  --df-success: #6ccb5f;
+
+  --df-shadow-menu: 0 6px 20px rgba(0, 0, 0, 0.48), 0 1px 3px rgba(0, 0, 0, 0.32);
+  --df-shadow-dialog: 0 12px 36px rgba(0, 0, 0, 0.56), 0 2px 6px rgba(0, 0, 0, 0.35);
+  --df-scrollbar-thumb: rgba(255, 255, 255, 0.16);
+  --df-scrollbar-thumb-hover: rgba(255, 255, 255, 0.28);
+  --df-folder-tile-bg: #272727;
+  --df-folder-tile-border: #383838;
+}
+
+html.light {
+  color-scheme: light;
+
+  --df-bg-window: #f3f3f3;
+  --df-bg-surface: #ffffff;
+  --df-bg-subtle: #f7f7f7;
+  --df-bg-control: #fbfbfb;
+  --df-bg-control-hover: #f0f0f0;
+  --df-bg-floating: #ffffff;
+  --df-bg-hover: #efefef;
+  --df-bg-pressed: #e5e5e5;
+  --df-bg-selected: rgba(0, 103, 192, 0.09);
+
+  --df-border-subtle: #e3e3e3;
+  --df-border-strong: #c8c8c8;
+
+  --df-text-primary: #1a1a1a;
+  --df-text-secondary: #5c5c5c;
+  --df-text-muted: #737373;
+
+  --df-accent: #0067c0;
+  --df-accent-hover: #005ba8;
+  --df-accent-pressed: #004e92;
+  --df-accent-fg: #ffffff;
+  --df-accent-subtle: rgba(0, 103, 192, 0.10);
+
+  --df-warning: #8a5300;
+  --df-warning-bg: rgba(181, 110, 0, 0.09);
+  --df-warning-border: rgba(181, 110, 0, 0.28);
+
+  --df-danger: #c42b1c;
+  --df-danger-bg: rgba(196, 43, 28, 0.08);
+  --df-danger-border: rgba(196, 43, 28, 0.28);
+
+  --df-success: #0f7b0f;
+
+  --df-shadow-menu: 0 6px 18px rgba(0, 0, 0, 0.13), 0 1px 3px rgba(0, 0, 0, 0.08);
+  --df-shadow-dialog: 0 12px 32px rgba(0, 0, 0, 0.18), 0 2px 6px rgba(0, 0, 0, 0.09);
+  --df-scrollbar-thumb: rgba(0, 0, 0, 0.18);
+  --df-scrollbar-thumb-hover: rgba(0, 0, 0, 0.32);
+  --df-folder-tile-bg: #f0f0f0;
+  --df-folder-tile-border: #d6d6d6;
+}
+
+@media (prefers-contrast: more) {
+  :root,
+  html.dark {
+    --df-border-subtle: #545454;
+    --df-border-strong: #767676;
+    --df-text-secondary: #d4d4d4;
+    --df-text-muted: #b5b5b5;
+  }
+  html.light {
+    --df-border-subtle: #949494;
+    --df-border-strong: #595959;
+    --df-text-secondary: #333333;
+    --df-text-muted: #4a4a4a;
+  }
 }
 
 * {
   box-sizing: border-box;
 }
 
-/* Fluent button active press state */
-button:active:not(:disabled) {
-  transform: scale(0.98);
-}
-
 @media (prefers-reduced-motion: reduce) {
-  *, ::before, ::after {
+  *,
+  ::before,
+  ::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
@@ -28,138 +126,82 @@ button:active:not(:disabled) {
   }
 }
 
-html {
-  background: transparent !important;
-  background-color: transparent !important;
+html.reduce-motion *,
+html.reduce-motion ::before,
+html.reduce-motion ::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
 }
 
-body {
-  background: transparent !important;
-  background-color: transparent !important;
-  color: #f3f3f3;
-  font-family: 'Segoe UI Variable Text', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
-  -webkit-font-smoothing: antialiased;
-  text-rendering: optimizeLegibility;
-}
-
+/* Keep root and overlay transparent for frameless desktop popover WebView */
+html,
+body,
 #root {
   background: transparent !important;
   background-color: transparent !important;
 }
 
+body {
+  color: var(--df-text-primary);
+  font-family: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI",
+    system-ui, -apple-system, sans-serif;
+  font-size: 13px;
+  line-height: 18px;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
 body.mode-dashboard {
-  background: #18191c !important;
-  background-color: #18191c !important;
+  background: var(--df-bg-window) !important;
+  background-color: var(--df-bg-window) !important;
+  color: var(--df-text-primary);
 }
 
 body.mode-overlay {
   background: transparent !important;
   background-color: transparent !important;
+  overflow: hidden !important;
 }
 
-/* Drag region */
+/* Accessible keyboard focus indicator */
+.df-focus-ring:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+[role="button"]:focus-visible,
+[role="menuitem"]:focus-visible,
+[role="option"]:focus-visible,
+[role="switch"]:focus-visible,
+[role="tab"]:focus-visible {
+  outline: 2px solid var(--df-accent);
+  outline-offset: 1px;
+}
+
 .drag-region {
   user-select: none;
 }
+
 .no-drag {
   user-select: auto;
 }
 
-/* Fluent-style acrylic surface */
-@layer components {
-  .acrylic {
-    background-color: rgba(31, 31, 31, 0.72);
-    backdrop-filter: blur(30px) saturate(140%);
-    -webkit-backdrop-filter: blur(30px) saturate(140%);
-  }
-  .acrylic-light {
-    background-color: rgba(41, 41, 41, 0.55);
-    backdrop-filter: blur(20px) saturate(140%);
-    -webkit-backdrop-filter: blur(20px) saturate(140%);
-  }
-  .mica {
-    background: #1e1f23;
-  }
-  .fluent-stroke {
-    border: 1px solid rgba(255, 255, 255, 0.08);
-  }
-  .fluent-stroke-subtle {
-    border: 1px solid rgba(255, 255, 255, 0.05);
-  }
-  .btn-fluent {
-    @apply inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-sm font-medium
-           transition-all duration-150 select-none;
-  }
-  .btn-primary {
-    @apply btn-fluent bg-white text-black font-semibold hover:bg-neutral-200 active:scale-[0.98] shadow-sm;
-  }
-  .btn-ghost {
-    @apply btn-fluent bg-transparent text-neutral-400 hover:text-white hover:bg-white/[0.06];
-  }
-  .card-fluent {
-    @apply rounded-xl p-5 fluent-stroke transition-colors duration-150;
-    background-color: #202126;
-  }
-  .card-fluent:hover {
-    border-color: rgba(255, 255, 255, 0.12);
-  }
-  .input-fluent {
-    @apply w-full px-3 py-2 rounded-lg text-sm transition-colors duration-150;
-    background-color: rgba(0, 0, 0, 0.25);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    color: #ffffff;
-  }
-  .input-fluent:focus {
-    outline: none;
-    border-color: rgba(255, 255, 255, 0.35);
-  }
-  .input-fluent::placeholder {
-    color: rgba(255, 255, 255, 0.35);
-  }
+/* Native-proportioned thin scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
 }
 
-/* Thin, dark scrollbars to match the Fluent aesthetic */
-::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
-}
 ::-webkit-scrollbar-track {
   background: transparent;
 }
+
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.1);
-  border-radius: 4px;
+  background: var(--df-scrollbar-thumb);
+  border-radius: 3px;
 }
+
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.2);
-}
-
-/* Reveal hover effect — subtle brightening of interactive surfaces
-   inspired by Fluent's reveal highlight. Applied via utility class. */
-.reveal {
-  position: relative;
-  overflow: hidden;
-}
-.reveal::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: radial-gradient(
-    200px circle at var(--reveal-x, 50%) var(--reveal-y, 50%),
-    rgba(255, 255, 255, 0.06),
-    transparent 60%
-  );
-  opacity: 0;
-  transition: opacity 180ms ease-fluent;
-  pointer-events: none;
-}
-.reveal:hover::after {
-  opacity: 1;
-}
-
-/* Disabled state for fluent buttons */
-.btn-accent:disabled,
-.btn-ghost:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
+  background: var(--df-scrollbar-thumb-hover);
 }

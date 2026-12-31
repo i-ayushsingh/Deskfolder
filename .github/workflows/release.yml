@@ -1,5 +1,8 @@
 name: Release
 
+permissions:
+  contents: read
+
 on:
   push:
     tags:
@@ -7,22 +10,15 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Tag name for the release (e.g. v0.2.1)'
-        required: false
-        default: 'v0.2.1'
+        description: 'Tag name to build (must match version in Cargo.toml, package.json, and tauri.conf.json, e.g. v0.3.0)'
+        required: true
+        type: string
 
 jobs:
-  release:
+  build-and-draft-release:
     permissions:
       contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: 'windows-latest'
-            args: '--bundles nsis,msi'
-
-    runs-on: ${{ matrix.platform }}
+    runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -43,30 +39,44 @@ jobs:
         with:
           workspaces: './src-tauri -> target'
 
+      - name: Determine and validate tag version
+        id: tag_info
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event.inputs.tag_name }}") {
+            "${{ github.event.inputs.tag_name }}"
+          } else {
+            "${{ github.ref_name }}"
+          }
+          if (-not ($tag -match '^v(\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?)$')) {
+            throw "Invalid release tag '$tag'. Expected v<semver>."
+          }
+          $tagVersion = $Matches[1]
+          $pkg = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $tauri = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $cargoMatch = [regex]::Match((Get-Content src-tauri/Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"')
+          if (-not $cargoMatch.Success) { throw "Could not read version from src-tauri/Cargo.toml" }
+          $cargo = $cargoMatch.Groups[1].Value
+          if ($pkg -ne $tagVersion -or $tauri -ne $tagVersion -or $cargo -ne $tagVersion) {
+            throw "Version mismatch: tag=$tagVersion package.json=$pkg tauri.conf.json=$tauri Cargo.toml=$cargo"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          "version=$tagVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+
       - name: Install dependencies
         run: npm ci
+
+      - name: Typecheck frontend
+        run: npx tsc --noEmit
 
       - name: Build frontend
         run: npm run build
 
-      - name: Run Rust tests
-        run: |
-          cd src-tauri
-          cargo test
+      - name: Run Rust unit tests
+        working-directory: src-tauri
+        run: cargo test --lib --locked
 
-      - name: Determine tag name
-        id: tag_info
-        shell: bash
-        run: |
-          if [ -n "${{ github.ref_name }}" ] && [[ "${{ github.ref_name }}" == v* ]]; then
-            echo "tag=${{ github.ref_name }}" >> $GITHUB_OUTPUT
-          elif [ -n "${{ github.event.inputs.tag_name }}" ]; then
-            echo "tag=${{ github.event.inputs.tag_name }}" >> $GITHUB_OUTPUT
-          else
-            echo "tag=v0.2.1" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Build and Release Tauri app
+      - name: Build NSIS installer
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -74,52 +84,55 @@ jobs:
           tagName: ${{ steps.tag_info.outputs.tag }}
           releaseName: 'DeskFolder ${{ steps.tag_info.outputs.tag }}'
           releaseBody: |
-            ## DeskFolder ${{ steps.tag_info.outputs.tag }}
-            
-            Mobile-style floating app folders for the Windows desktop.
-            
-            ### 🔧 What's New & Fixed in ${{ steps.tag_info.outputs.tag }}
-            - 🎯 **Desktop Hook Precision & Double-Click Stability**: Matches each group's actual shortcut stem (including Public Desktop collision handling), restricts interception strictly to the real Windows desktop (`Progman`/`WorkerW` → `SHELLDLL_DefView` → `SysListView32`), anchors popovers to the desktop icon center, and cleanly absorbs double-clicks without flashing windows or jumping to a moved mouse cursor.
-            - ⚡ **Zero-COM Hook Callback & Single Reusable Overlay**: Precomputed desktop icon rect cache off-thread, narrowed config write locks, and a single reusable overlay WebView window pre-created at startup.
-            - 🚀 **Opt-In Start with Windows & Tray Hook Toggle**: Enable **Start with Windows** (`--background`) in Settings (default off), hold **Shift** to bypass left/right click interception, or toggle **Pause desktop hook** directly from the system tray.
-            - 🛡️ **Icon Cache Retention & Atomic Config Recovery**: Preserves active group `.ico` files across startups/pruning, uses atomic `MoveFileExW` replacement, preserves `.corrupt.*` config backups with a Dashboard warning banner if unreadable, and inspects `.lnk` target/arguments instead of folder names in self-reference guards.
+            See `CHANGELOG.md` and `docs/release/RELEASE_NOTES_${{ steps.tag_info.outputs.tag }}.md` (when present) for full details.
 
-            ### 🖥️ Requirements
-            - **Windows 11 build 22000+** (21H2 or later). Older builds show a warning; support is best-effort.
-            - Microsoft Store / UWP apps are not yet enumerated — Win32 apps only.
-
-            ### ⚠️ SmartScreen & Integrity
-            Installers are **unsigned** — expect a Windows SmartScreen prompt ("More info" → "Run anyway").
+            ### Integrity Verification
+            Installers are **unsigned** — expect a Windows SmartScreen prompt ("More info" -> "Run anyway").
             Verify downloads against `SHA256SUMS.txt` before running:
             ```powershell
-            Get-FileHash DeskFolder_*_x64-setup.exe -Algorithm SHA256
-            # compare with the matching line in SHA256SUMS.txt
+            Get-FileHash DeskFolder_${{ steps.tag_info.outputs.version }}_x64-setup.exe -Algorithm SHA256
             ```
-            No auto-updater in 0.2.x — check this page for new releases.
-            
-            ### 📥 Download Installer
-            - **NSIS Setup Installer**: `DeskFolder_..._x64-setup.exe` (Recommended - includes auto-uninstaller with app logo)
-            - **MSI Windows Installer**: `DeskFolder_..._x64_en-US.msi`
-          releaseDraft: false
-          # Keep prerelease:true for 0.x — set to false for 1.0.0.
+          releaseDraft: true
           prerelease: true
-          args: ${{ matrix.args }}
+          args: '--bundles nsis -- --locked'
 
-      - name: Generate SHA256 checksums
+      - name: Verify production artifact has no QA markers
         shell: pwsh
         run: |
-          Get-ChildItem -Path src-tauri/target/release/bundle -Recurse -Include *-setup.exe, *.msi | ForEach-Object { Get-FileHash $_.FullName -Algorithm SHA256 } | ForEach-Object { "$($_.Hash.ToLower())  $($_.Path | Split-Path -Leaf)" } | Out-File -FilePath SHA256SUMS.txt -Encoding ascii
-          Get-Content SHA256SUMS.txt
+          $exe = "src-tauri/target/release/deskfolder.exe"
+          if (-not (Test-Path $exe)) { throw "Missing built executable: $exe" }
+          ./scripts/verify-prod-artifact.ps1 -ExePath $exe
 
-      - name: Upload checksums
+      - name: Stage release artifacts and generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $outDir = "release-artifacts"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $ver = "${{ steps.tag_info.outputs.version }}"
+          Copy-Item "src-tauri/target/release/deskfolder.exe" "$outDir/DeskFolder.exe" -Force
+          $setup = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $setup) { throw "NSIS setup installer not found" }
+          Copy-Item $setup.FullName "$outDir/DeskFolder_${ver}_x64-setup.exe" -Force
+          $files = @("$outDir/DeskFolder.exe", "$outDir/DeskFolder_${ver}_x64-setup.exe")
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+            "$h  $(Split-Path $f -Leaf)"
+          }
+          $lines | Out-File -FilePath "$outDir/SHA256SUMS.txt" -Encoding ascii
+          Get-Content "$outDir/SHA256SUMS.txt"
+
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: SHA256SUMS
-          path: SHA256SUMS.txt
+          name: DeskFolder-${{ steps.tag_info.outputs.tag }}-windows-x64
+          path: |
+            release-artifacts/DeskFolder.exe
+            release-artifacts/DeskFolder_${{ steps.tag_info.outputs.version }}_x64-setup.exe
+            release-artifacts/SHA256SUMS.txt
 
-      - name: Attach checksums to GitHub Release
+      - name: Attach checksums to draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
-          gh release upload "${{ steps.tag_info.outputs.tag }}" SHA256SUMS.txt --clobber || true
+          gh release upload "${{ steps.tag_info.outputs.tag }}" release-artifacts/SHA256SUMS.txt --clobber

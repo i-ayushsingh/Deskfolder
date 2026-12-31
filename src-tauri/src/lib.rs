@@ -42,24 +42,109 @@ pub fn has_background_arg(argv: &[String]) -> bool {
     argv.iter().any(|a| a == "--background")
 }
 
+pub fn has_quit_arg(argv: &[String]) -> bool {
+    argv.iter().any(|a| a == "--quit")
+}
+
+pub fn has_cleanup_uninstall_arg(argv: &[String]) -> bool {
+    argv.iter().any(|a| a == "--cleanup-uninstall")
+}
+
+fn default_config_dir_for_cleanup() -> Option<std::path::PathBuf> {
+    #[cfg(feature = "qa-isolation")]
+    if let Ok(custom) = std::env::var("DESKFOLDER_QA_CONFIG_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return Some(std::path::PathBuf::from(trimmed));
+        }
+    }
+    let appdata = std::env::var("APPDATA").ok()?;
+    Some(std::path::PathBuf::from(appdata).join("com.deskfolder.desktop"))
+}
+
+/// Optional explicit activation source CLI argument (`--source taskbar` / `--source=desktop`).
+pub fn parse_activation_source_arg(argv: &[String]) -> Option<crate::monitor::ActivationSource> {
+    let parse_val = |v: &str| match v.trim_matches('"').to_ascii_lowercase().as_str() {
+        "taskbar" => Some(crate::monitor::ActivationSource::Taskbar),
+        "desktop" => Some(crate::monitor::ActivationSource::Desktop),
+        _ => None,
+    };
+    let mut iter = argv.iter();
+    while let Some(a) = iter.next() {
+        if a == "--source" {
+            if let Some(v) = iter.next() {
+                return parse_val(v);
+            }
+        } else if let Some(v) = a.strip_prefix("--source=") {
+            return parse_val(v);
+        }
+    }
+    None
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Capture launch arguments, cursor position, and taskbar/desktop hit-test
+    // as early as possible (before Tauri/WebView2 initializes) so cold-start
+    // activation always knows whether the shortcut came from the taskbar or desktop.
+    let initial_argv: Vec<String> = std::env::args().collect();
+
+    // Headless uninstall cleanup mode (runs synchronously from NSIS before app data
+    // is deleted; never spawns WebView2, tray, or hooks).
+    if has_cleanup_uninstall_arg(&initial_argv) {
+        let remaining_tb = default_config_dir_for_cleanup()
+            .map(|dir| crate::shortcut::cleanup_for_uninstall(&dir).remaining_taskbar_pinned)
+            .unwrap_or(0);
+        if remaining_tb > 0 {
+            std::process::exit(42);
+        }
+        std::process::exit(0);
+    }
+
+    let early_cursor = crate::monitor::get_cursor_pos().ok();
+    let early_taskbar_ctx = early_cursor
+        .and_then(hook::taskbar_context_at_point)
+        .or_else(hook::taskbar_context_from_foreground);
+    let early_is_desktop = early_taskbar_ctx.is_none()
+        && early_cursor.map(hook::is_desktop_at_point).unwrap_or(false);
+
     eprintln!("[DeskFolder] Starting run()...");
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             let cursor = crate::monitor::get_cursor_pos().ok();
             let state = app.state::<AppState>();
-            if let Some(folder_id) = parse_open_folder_arg(&argv) {
-                state.request_open_folder_from_cli(app, folder_id, cursor);
+            if has_quit_arg(&argv) {
+                crate::state::mark_app_quitting();
+                crate::hook::shutdown_hook();
+                crate::tray::remove_tray(app);
+                app.exit(0);
+            } else if let Some(folder_id) = parse_open_folder_arg(&argv) {
+                // Folder-specific activation: detect desktop vs taskbar source and
+                // open ONLY the requested floating folder (never dashboard or hidden tray).
+                let explicit_source = parse_activation_source_arg(&argv);
+                let folder_name = state
+                    .get_config()
+                    .folders
+                    .get(&folder_id)
+                    .map(|f| f.name.clone());
+                let activation = crate::state::resolve_cli_activation(
+                    explicit_source,
+                    cursor,
+                    &folder_id,
+                    folder_name.as_deref(),
+                );
+                state.request_open_folder_from_cli(app, folder_id, activation);
+            } else if has_dashboard_arg(&argv) {
+                let _ = crate::tray::ensure_tray(app);
+                if let Err(e) = crate::state::ensure_and_show_dashboard(app) {
+                    eprintln!("[DeskFolder] single-instance restore dashboard failed: {}", e);
+                }
             } else {
-                // Default action for secondary instance without args: show dashboard
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.unminimize();
-                    let _ = win.set_always_on_top(true);
-                    let _ = win.set_focus();
-                    let _ = win.set_always_on_top(false);
+                // Subsequent normal launch: restore/ensure system tray WITHOUT
+                // automatically opening (or disrupting) the management window.
+                if let Err(e) = crate::tray::ensure_tray(app) {
+                    eprintln!("[DeskFolder] single-instance ensure tray failed: {}", e);
                 }
             }
         }))
@@ -76,10 +161,16 @@ pub fn run() {
             commands::reorder_apps,
             commands::open_folder,
             commands::close_overlay,
+            commands::resize_overlay,
+            commands::broadcast_preferences,
             commands::show_dashboard,
             commands::hide_dashboard,
             commands::minimize_dashboard,
             commands::toggle_maximize_dashboard,
+            commands::is_dashboard_maximized,
+            commands::get_hook_paused,
+            commands::set_hook_paused,
+            commands::resolve_target_name,
             commands::validate_app,
             commands::refresh_health,
             commands::repair_shortcut,
@@ -89,6 +180,7 @@ pub fn run() {
             commands::import_config,
             commands::edit_folder_in_dashboard,
             commands::add_app_in_dashboard,
+            commands::take_pending_dashboard_nav,
             commands::get_system_accent,
             commands::get_installed_apps,
             commands::reorder_folders,
@@ -100,9 +192,31 @@ pub fn run() {
             commands::set_autostart,
             commands::get_recovery_warning,
             commands::dismiss_recovery_warning,
+            commands::open_config_dir,
+            commands::export_raw_config,
+            commands::reset_config_with_backup,
         ])
-        .setup(|app| {
+        .setup(move |app| {
             eprintln!("[DeskFolder] .setup() starting...");
+
+            // If launched solely with `--quit` when no primary instance is running,
+            // exit cleanly and immediately without spawning tray, hooks, or WebView2.
+            if has_quit_arg(&initial_argv) {
+                crate::state::mark_app_quitting();
+                app.handle().exit(0);
+                return Ok(());
+            }
+
+            #[cfg(feature = "qa-isolation")]
+            {
+                eprintln!("[DeskFolder QA MODE] Isolated QA build active!");
+                if let Ok(d) = std::env::var("DESKFOLDER_QA_CONFIG_DIR") {
+                    eprintln!("[DeskFolder QA MODE] DESKFOLDER_QA_CONFIG_DIR={}", d);
+                }
+                if let Ok(d) = std::env::var("DESKFOLDER_QA_DESKTOP_DIR") {
+                    eprintln!("[DeskFolder QA MODE] DESKFOLDER_QA_DESKTOP_DIR={}", d);
+                }
+            }
 
             #[cfg(windows)]
             {
@@ -115,16 +229,18 @@ pub fn run() {
             }
 
             // Hydrate state from disk with recovery & corrupt-file preservation.
-            let (loaded_config, recovery_warning) = match config::load_with_notice(app.handle()) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    eprintln!("[DeskFolder] config load failed: {}", e);
-                    (
-                        crate::models::FoldersConfig::default(),
-                        Some(format!("Configuration could not be loaded: {}", e)),
-                    )
-                }
-            };
+            let (loaded_config, recovery_warning, config_existed) =
+                match config::load_with_notice_and_existence(app.handle()) {
+                    Ok(triple) => triple,
+                    Err(e) => {
+                        eprintln!("[DeskFolder] config load failed: {}", e);
+                        (
+                            crate::models::FoldersConfig::default(),
+                            Some(format!("Configuration could not be loaded: {}", e)),
+                            true,
+                        )
+                    }
+                };
 
             let has_recovery_warning = recovery_warning.is_some();
             let state = app.state::<AppState>();
@@ -136,105 +252,180 @@ pub fn run() {
                 *lock = loaded_config.clone();
             }
             state.set_recovery_warning(recovery_warning);
-            // Populate precomputed hook cache before installing hook.
+            // Populate precomputed hook cache before priming icon rects / installing hook.
             hook::update_hook_cache(&loaded_config);
 
-            // Pre-create ONE reusable overlay window on the MAIN thread so the
-            // very first click opens immediately without spawning WebView2 per group.
-            if app.get_webview_window(state::OVERLAY_LABEL).is_none() {
-                if let Err(e) =
-                    AppState::ensure_overlay_window(app.handle(), state::OVERLAY_LABEL)
+            let target_folder = parse_open_folder_arg(&initial_argv);
+            let show_dash_flag = has_dashboard_arg(&initial_argv);
+            let is_background = has_background_arg(&initial_argv);
+            let is_folder_cold_start = target_folder.is_some();
+
+            eprintln!(
+                "[DeskFolder] argv: {:?}, target_folder: {:?}, background: {}, config_existed: {}",
+                initial_argv, target_folder, is_background, config_existed
+            );
+
+            // Resolve cold-start activation source BEFORE launching desktop icon lookup
+            // so taskbar cold starts skip desktop enumeration and anchor strictly to the taskbar.
+            let cold_activation = target_folder.as_ref().map(|fid| {
+                let explicit_source = parse_activation_source_arg(&initial_argv);
+                let folder_name = loaded_config.folders.get(fid).map(|f| f.name.as_str());
+
+                if explicit_source == Some(monitor::ActivationSource::Taskbar)
+                    || (explicit_source.is_none() && early_taskbar_ctx.is_some())
                 {
-                    eprintln!(
-                        "[DeskFolder] Pre-create reusable overlay window '{}' failed: {}",
-                        state::OVERLAY_LABEL,
-                        e
-                    );
-                }
-            }
-
-            // Decide whether to show the dashboard window:
-            // - Normal launch (no --open-folder and no --background): show dashboard immediately.
-            // - --open-folder cold start (without --dashboard): keep dashboard hidden, open overlay.
-            // - --background (autostart, without --dashboard): keep dashboard hidden in tray.
-            // - Recovery warning present: always show dashboard so the user sees it.
-            {
-                let argv: Vec<String> = std::env::args().collect();
-                let target_folder = parse_open_folder_arg(&argv);
-                let show_dash_flag = has_dashboard_arg(&argv);
-                let is_background = has_background_arg(&argv);
-                let startup_cursor = crate::monitor::get_cursor_pos().ok();
-                eprintln!(
-                    "[DeskFolder] argv: {:?}, target_folder: {:?}, background: {}",
-                    argv, target_folder, is_background
-                );
-
-                let should_show_main =
-                    has_recovery_warning || show_dash_flag || (target_folder.is_none() && !is_background);
-
-                if should_show_main {
-                    if let Some(main_win) = app.get_webview_window("main") {
-                        eprintln!("[DeskFolder] Showing and focusing main window...");
-                        let _ = main_win.show();
-                        let _ = main_win.unminimize();
-                        let _ = main_win.set_always_on_top(true);
-                        let _ = main_win.set_focus();
-                        let _ = main_win.set_always_on_top(false);
-                    } else {
-                        eprintln!("[DeskFolder] ERROR: 'main' webview window not found!");
+                    let mut tb = early_taskbar_ctx.or_else(hook::taskbar_context_from_foreground);
+                    if let (Some(ref mut tb_ctx), Some(name)) = (&mut tb, folder_name) {
+                        tb_ctx.button_rect =
+                            hook::try_find_taskbar_button_rect(name, early_cursor);
+                    }
+                    let pt = tb
+                        .and_then(|t| t.button_rect.map(|r| r.center()))
+                        .or(early_cursor)
+                        .or_else(|| tb.map(|t| t.taskbar_rect.center()))
+                        .unwrap_or((500, 500));
+                    crate::state::ActivationContext {
+                        source: monitor::ActivationSource::Taskbar,
+                        anchor_pt: pt,
+                        anchor_rect: tb.and_then(|t| t.button_rect),
+                        taskbar: tb,
+                    }
+                } else if explicit_source == Some(monitor::ActivationSource::Desktop)
+                    || early_is_desktop
+                {
+                    crate::state::ActivationContext {
+                        source: monitor::ActivationSource::Desktop,
+                        anchor_pt: early_cursor.unwrap_or((500, 500)),
+                        anchor_rect: None,
+                        taskbar: None,
+                    }
+                } else {
+                    crate::state::ActivationContext {
+                        source: monitor::ActivationSource::Unknown,
+                        anchor_pt: early_cursor.unwrap_or((500, 500)),
+                        anchor_rect: None,
+                        taskbar: None,
                     }
                 }
+            });
 
-                if let Some(folder_id) = target_folder {
-                    state.request_open_folder(app.handle(), folder_id, startup_cursor);
+            // On cold-start folder activation, resolve the exact desktop shortcut icon
+            // bounding rect in parallel ONLY for desktop-originated activations.
+            if is_folder_cold_start {
+                if cold_activation
+                    .as_ref()
+                    .map(|c| c.source == monitor::ActivationSource::Desktop)
+                    .unwrap_or(false)
+                {
+                    hook::prime_desktop_icon_rects_async();
+                }
+                if app.get_webview_window(state::OVERLAY_LABEL).is_none() {
+                    if let Err(e) =
+                        AppState::ensure_overlay_window(app.handle(), state::OVERLAY_LABEL)
+                    {
+                        eprintln!(
+                            "[DeskFolder] Create overlay window '{}' failed: {}",
+                            state::OVERLAY_LABEL,
+                            e
+                        );
+                    }
                 }
             }
 
-            // Do NOT wipe the icon cache at startup: desktop shortcuts point to
-            // cached folder_*.ico files. Missing group icons are regenerated in
-            // the background thread below.
-
-            // Setup system tray (isolated: log and continue, never abort setup)
-            eprintln!("[DeskFolder] Calling tray::setup...");
-            if let Err(e) = tray::setup(app.handle()) {
-                eprintln!("[DeskFolder] Tray setup error: {}", e);
-            } else {
-                eprintln!("[DeskFolder] Tray setup SUCCESSFUL");
-            }
-
-            // Initialize desktop right-click interceptor and single-click hook
-            // (isolated: catch panics, log and continue, never abort setup)
+            // Initialize desktop right-click interceptor, single-click hook, and
+            // event-driven foreground-window dismissal hook.
             {
                 let hook_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     hook::init_hook(app.handle());
                 }));
-                if let Err(_) = hook_res {
+                if hook_res.is_err() {
                     eprintln!("[DeskFolder] Hook init panicked, continuing without hook");
                 }
             }
 
-            // Background: regenerate missing group icons, validate apps/shortcuts,
-            // and warm up installed apps cache.
-            {
-                let handle = app.handle().clone();
-                let spawn_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    std::thread::spawn(move || {
-                        let state = handle.state::<AppState>();
-                        let cfg = state.get_config();
-                        icons::regenerate_missing_folder_icons(&handle, &cfg);
-                        if let Err(e) = state.validate_all_apps(&handle) {
-                            eprintln!("[DeskFolder] Background validate failed: {}", e);
-                        }
-                        let _ = state.get_or_scan_installed_apps(&handle, false);
+            // Determine launch mode:
+            // - Folder cold start (`--open-folder`): open ONLY the requested folder;
+            //   no management window, no tray icon forced, no installed-apps scan.
+            // - Background autostart (`--background`): show tray icon, zero WebView2 windows.
+            // - First-ever normal launch: enable Start with Windows by default, persist
+            //   onboarding/autostart markers, show tray icon, and open management window.
+            // - Subsequent normal launch / upgrade: show tray icon, no management window.
+            // - Explicit `--dashboard` or recovery warning: show tray icon + management window.
+            if let (Some(folder_id), Some(activation)) = (target_folder, cold_activation) {
+                state.request_open_folder_with_context(app.handle(), folder_id, activation);
+            } else {
+                // Start system tray (isolated: log and continue, never abort setup)
+                eprintln!("[DeskFolder] Calling tray::setup...");
+                if let Err(e) = tray::setup(app.handle()) {
+                    eprintln!("[DeskFolder] Tray setup error: {}", e);
+                } else {
+                    eprintln!("[DeskFolder] Tray setup SUCCESSFUL");
+                }
+
+                let is_first_normal_launch = !is_background
+                    && crate::state::should_show_dashboard_on_normal_launch(
+                        &loaded_config,
+                        config_existed,
+                    );
+
+                if is_first_normal_launch {
+                    // Fresh installation: register Start with Windows by default (no-op in QA mode)
+                    // and persist both onboarding completion and autostart policy.
+                    let autostart_ok = crate::system::set_autostart_enabled(true).is_ok();
+                    let _ = state.mutate_config(app.handle(), |cfg| {
+                        cfg.onboarding_completed = Some(true);
+                        cfg.autostart_configured = Some(true);
+                        cfg.autostart_enabled = Some(autostart_ok);
+                        Ok(())
                     });
-                }));
-                if let Err(_) = spawn_res {
-                    eprintln!("[DeskFolder] Failed to spawn background scan thread, continuing");
+                } else if config_existed
+                    && (loaded_config.onboarding_completed.is_none()
+                        || loaded_config.autostart_configured.is_none())
+                {
+                    // Existing installation upgrade: never restart onboarding or override
+                    // an existing user's Windows startup preference.
+                    let current_reg = crate::system::get_autostart_enabled();
+                    let _ = state.mutate_config(app.handle(), |cfg| {
+                        if cfg.onboarding_completed.is_none() {
+                            cfg.onboarding_completed = Some(true);
+                        }
+                        if cfg.autostart_configured.is_none() {
+                            cfg.autostart_configured = Some(true);
+                            cfg.autostart_enabled = Some(current_reg);
+                        }
+                        Ok(())
+                    });
+                }
+
+                let should_show_main = has_recovery_warning || show_dash_flag || is_first_normal_launch;
+                if should_show_main {
+                    eprintln!("[DeskFolder] Showing and focusing main window...");
+                    if let Err(e) = crate::state::ensure_and_show_dashboard(app.handle()) {
+                        eprintln!("[DeskFolder] ERROR: failed to show main window: {}", e);
+                    }
                 }
             }
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running DeskFolder");
+        .on_window_event(|window, event| {
+            if window.label() == state::MAIN_WINDOW_LABEL {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    if !state::is_app_quitting() {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building DeskFolder");
+
+    app.run(|_app_handle, event| {
+        if let tauri::RunEvent::ExitRequested { api, .. } = event {
+            if !state::is_app_quitting() {
+                api.prevent_exit();
+            }
+        }
+    });
 }

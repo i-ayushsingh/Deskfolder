@@ -50,6 +50,63 @@ pub(crate) fn id_prefix(id: &str) -> String {
     id.chars().take(8).collect()
 }
 
+/// Prefix for all per-folder Windows AppUserModelIDs.
+pub const FOLDER_AUMID_PREFIX: &str = "com.deskfolder.desktop.folder.";
+
+/// Stable per-folder Windows AppUserModelID so pinned taskbar shortcuts keep
+/// independent identity and never group into the main management window button.
+pub fn folder_aumid(folder_id: &str) -> String {
+    format!("{}{}", FOLDER_AUMID_PREFIX, folder_id.trim())
+}
+
+/// Stamp `PKEY_AppUserModel_ID` on a `.lnk` file via COM `IPropertyStore`.
+/// Best-effort: failure is logged and does not break shortcut creation.
+#[cfg(windows)]
+fn set_shortcut_aumid(lnk_path: &Path, aumid: &str) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::{GUID, Interface, PCWSTR, PROPVARIANT};
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READWRITE,
+    };
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PROPERTYKEY};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+    // PKEY_AppUserModel_ID = {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, 5
+    const PKEY_APPUSERMODEL_ID: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
+        pid: 5,
+    };
+
+    let _guard = ComApt::new();
+    unsafe {
+        let Ok(link): Result<IShellLinkW, _> =
+            CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+        else {
+            return;
+        };
+        let Ok(persist): Result<IPersistFile, _> = link.cast() else {
+            return;
+        };
+        let wide_path: Vec<u16> = lnk_path.as_os_str().encode_wide().chain(Some(0)).collect();
+        if persist
+            .Load(PCWSTR::from_raw(wide_path.as_ptr()), STGM_READWRITE)
+            .is_err()
+        {
+            return;
+        }
+        let Ok(store): Result<IPropertyStore, _> = link.cast() else {
+            return;
+        };
+        let pv = PROPVARIANT::from(aumid);
+        if store.SetValue(&PKEY_APPUSERMODEL_ID, &pv).is_ok() && store.Commit().is_ok() {
+            let _ = persist.Save(PCWSTR::from_raw(wide_path.as_ptr()), true);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn set_shortcut_aumid(_lnk_path: &Path, _aumid: &str) {}
+
 /// Resolve the Public Desktop directory (if available).
 pub fn public_desktop_dir() -> Option<PathBuf> {
     #[cfg(windows)]
@@ -96,7 +153,17 @@ pub fn has_public_desktop_collision(stem: &str) -> bool {
 }
 
 /// Resolve the user's Desktop directory.
+/// Under `--features qa-isolation`, respects `DESKFOLDER_QA_DESKTOP_DIR`.
 pub fn desktop_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    #[cfg(feature = "qa-isolation")]
+    if let Ok(custom) = std::env::var("DESKFOLDER_QA_DESKTOP_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            std::fs::create_dir_all(&p).map_err(|e| format!("QA desktop mkdir: {}", e))?;
+            return Ok(p);
+        }
+    }
     if let Ok(d) = app.path().desktop_dir() {
         if d.exists() {
             return Ok(d);
@@ -192,7 +259,7 @@ pub fn legacy_shortcut_path(app: &AppHandle, folder_id: &str) -> Result<PathBuf,
     Ok(desk.join(format!("DeskFolder_{}.lnk", safe_id)))
 }
 
-/// --- Safety helpers: constrained delete + ownership verify ---
+// --- Safety helpers: constrained delete + ownership verify ---
 
 #[cfg(windows)]
 struct ComApt {
@@ -385,7 +452,12 @@ fn is_deskfolder_owned(path: &Path) -> bool {
 
 /// Ensure `candidate` is inside `desktop` and has `.lnk` extension.
 fn check_inside_desktop(desktop: &Path, candidate: &Path) -> Result<PathBuf, String> {
-    if candidate.extension().and_then(|e| e.to_str()).map(|s| s.eq_ignore_ascii_case("lnk")).unwrap_or(false) != true {
+    if !candidate
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.eq_ignore_ascii_case("lnk"))
+        .unwrap_or(false)
+    {
         return Err(format!("refusing delete: not a .lnk file: {:?}", candidate));
     }
     // Canonicalize when possible for strict containment; fall back to absolute compare.
@@ -521,6 +593,10 @@ pub fn create_or_update(app: &AppHandle, folder: &Folder) -> Result<PathBuf, Str
     link.save(&lnk_path)
         .map_err(|e| format!("failed to save shortcut at {:?}: {}", lnk_path, e))?;
 
+    // Stamp a stable per-folder AppUserModelID so pinned taskbar shortcuts keep
+    // independent identity and do not group into the main management window button.
+    set_shortcut_aumid(&lnk_path, &folder_aumid(&folder.id));
+
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -583,7 +659,12 @@ pub fn remove_by_id(app: &AppHandle, folder_id: &str) -> Result<(), String> {
         if let Ok(entries) = std::fs::read_dir(&desk) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if p.extension().and_then(|e| e.to_str()).map(|s| s.eq_ignore_ascii_case("lnk")).unwrap_or(false) != true {
+                if !p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.eq_ignore_ascii_case("lnk"))
+                    .unwrap_or(false)
+                {
                     continue;
                 }
                 if let Some(found) = read_shortcut_folder_id(&p) {
@@ -600,6 +681,314 @@ pub fn remove_by_id(app: &AppHandle, folder_id: &str) -> Result<(), String> {
 /// Repair or recreate a missing shortcut.
 pub fn repair(app: &AppHandle, folder: &Folder) -> Result<PathBuf, String> {
     create_or_update(app, folder)
+}
+
+/// Read `PKEY_AppUserModel_ID` from a `.lnk` file via COM `IPropertyStore`.
+pub fn read_shortcut_aumid(path: &Path) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::{GUID, Interface, PCWSTR};
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
+        };
+        use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PROPERTYKEY};
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+        const PKEY_APPUSERMODEL_ID: PROPERTYKEY = PROPERTYKEY {
+            fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
+            pid: 5,
+        };
+
+        let _guard = ComApt::new();
+        unsafe {
+            let link: IShellLinkW =
+                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+            let persist: IPersistFile = link.cast().ok()?;
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            persist.Load(PCWSTR::from_raw(wide.as_ptr()), STGM_READ).ok()?;
+            let store: IPropertyStore = link.cast().ok()?;
+            let pv = store.GetValue(&PKEY_APPUSERMODEL_ID).ok()?;
+            let s = pv.to_string();
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Summary returned by uninstall shortcut cleanup.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct UninstallCleanupReport {
+    pub removed_desktop_shortcuts: usize,
+    pub removed_temp_files: usize,
+    pub unpinned_taskbar_shortcuts: usize,
+    pub remaining_taskbar_pinned: usize,
+}
+
+/// Resolve all candidate desktop directories (OneDrive/redirected known folder,
+/// `%USERPROFILE%\Desktop`, and `%PUBLIC%\Desktop`), deduplicated.
+pub fn all_desktop_dirs_for_cleanup() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.exists() {
+            return;
+        }
+        let key = p
+            .canonicalize()
+            .unwrap_or_else(|_| p.clone())
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if seen.insert(key) {
+            dirs.push(p);
+        }
+    };
+
+    #[cfg(feature = "qa-isolation")]
+    if let Ok(custom) = std::env::var("DESKFOLDER_QA_DESKTOP_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            push_unique(PathBuf::from(trimmed));
+            return dirs;
+        }
+    }
+
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows::Win32::UI::Shell::{FOLDERID_Desktop, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+        if let Ok(pwstr) = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None) {
+            if !pwstr.is_null() {
+                let s = pwstr.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(pwstr.0 as *const _));
+                if !s.trim().is_empty() {
+                    push_unique(PathBuf::from(s));
+                }
+            }
+        }
+    }
+
+    if let Ok(user_profile) = std::env::var("USERPROFILE") {
+        push_unique(PathBuf::from(user_profile).join("Desktop"));
+    }
+    if let Some(pub_desk) = public_desktop_dir() {
+        push_unique(pub_desk);
+    }
+    dirs
+}
+
+/// User's pinned taskbar shortcuts directory (read/verify only unless shell verb succeeds).
+pub fn user_pinned_taskbar_dir() -> Option<PathBuf> {
+    let appdata = std::env::var("APPDATA").ok()?;
+    let p = PathBuf::from(appdata)
+        .join("Microsoft")
+        .join("Internet Explorer")
+        .join("Quick Launch")
+        .join("User Pinned")
+        .join("TaskBar");
+    if p.exists() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+/// Pure ownership predicate for uninstall cleanup (unit-testable).
+/// NEVER matches by filename or icon alone — requires positive target/args/AUMID evidence.
+pub fn is_owned_shortcut_evidence(
+    target: &str,
+    args: &str,
+    aumid: Option<&str>,
+    known_folder_ids: &std::collections::HashSet<String>,
+) -> bool {
+    if let Some(id) = aumid {
+        if id.trim().to_ascii_lowercase().starts_with(FOLDER_AUMID_PREFIX) {
+            return true;
+        }
+    }
+    if let Some(fid) = parse_id_from_lnk_args(args) {
+        if known_folder_ids.contains(&fid) || is_deskfolder_target_or_args(target, args) {
+            return true;
+        }
+    }
+    // Check explicit DeskFolder target exe combined with `--open-folder` (never delete
+    // the main DeskFolder app shortcut itself — only generated folder shortcuts).
+    is_deskfolder_target_or_args(target, args) && args.contains("--open-folder")
+}
+
+/// Verify a `.lnk` file belongs to a generated DeskFolder folder shortcut using
+/// target, arguments, folder ID, and `PKEY_AppUserModel_ID`.
+fn is_owned_folder_shortcut_file(
+    path: &Path,
+    known_folder_ids: &std::collections::HashSet<String>,
+) -> bool {
+    if !path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.eq_ignore_ascii_case("lnk"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let meta = read_lnk_full_meta(path);
+    let aumid = read_shortcut_aumid(path);
+    match meta {
+        Some((target, args, _)) => {
+            is_owned_shortcut_evidence(&target, &args, aumid.as_deref(), known_folder_ids)
+        }
+        None => aumid
+            .as_deref()
+            .map(|id| id.trim().to_ascii_lowercase().starts_with(FOLDER_AUMID_PREFIX))
+            .unwrap_or(false),
+    }
+}
+
+/// Attempt to invoke the supported Windows Shell verb (`taskbarunpin`) on a
+/// DeskFolder-owned pinned taskbar shortcut. Never touches undocumented registry
+/// blobs, never restarts Explorer, and never affects unrelated pinned apps.
+#[cfg(windows)]
+fn try_unpin_shortcut_via_shell(lnk_path: &Path) -> bool {
+    use std::process::Command;
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    let Some(parent) = lnk_path.parent().and_then(|p| p.to_str()) else {
+        return false;
+    };
+    let Some(name) = lnk_path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let esc = |s: &str| s.replace('\'', "''");
+    let script = format!(
+        "$ErrorActionPreference='SilentlyContinue'; \
+         $sh=New-Object -ComObject Shell.Application; \
+         $dir=$sh.NameSpace('{}'); \
+         if ($dir) {{ \
+           $item=$dir.ParseName('{}'); \
+           if ($item) {{ \
+             foreach ($v in $item.Verbs()) {{ \
+               $n=($v.Name -replace '&','').Trim().ToLower(); \
+               if ($n -eq 'unpin from taskbar' -or $n -eq 'taskbarunpin') {{ $v.DoIt(); break }} \
+             }} \
+           }} \
+         }}",
+        esc(parent),
+        esc(name)
+    );
+    let _ = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    !lnk_path.exists()
+}
+
+#[cfg(not(windows))]
+fn try_unpin_shortcut_via_shell(_lnk_path: &Path) -> bool {
+    false
+}
+
+/// Complete, ownership-verified cleanup executed during full uninstallation
+/// BEFORE application data is removed (so folder IDs and recorded paths are still
+/// available for reliable ownership verification).
+pub fn cleanup_for_uninstall(config_dir: &Path) -> UninstallCleanupReport {
+    let mut report = UninstallCleanupReport::default();
+    let cfg_path = config_dir.join("folders.json");
+    let bak_path = config_dir.join("folders.json.bak");
+
+    let mut known_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut recorded_paths: Vec<PathBuf> = Vec::new();
+    let (cfg, _) = crate::config::load_with_notice_in_paths(&cfg_path, &bak_path);
+    for (id, folder) in cfg.folders {
+        known_ids.insert(id);
+        if let Some(sc) = folder.shortcut_path {
+            recorded_paths.push(PathBuf::from(sc));
+        }
+    }
+
+    // 1. Delete verified DeskFolder-owned folder shortcuts across all desktop dirs.
+    let mut checked: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut try_delete_desktop_lnk = |p: &Path| {
+        let key = p
+            .canonicalize()
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if !checked.insert(key) || !p.exists() {
+            return;
+        }
+        if is_owned_folder_shortcut_file(p, &known_ids)
+            && std::fs::remove_file(p).is_ok()
+        {
+            notify_delete(p);
+            report.removed_desktop_shortcuts += 1;
+        }
+    };
+
+    for desk in all_desktop_dirs_for_cleanup() {
+        if let Ok(entries) = std::fs::read_dir(&desk) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.eq_ignore_ascii_case("lnk"))
+                    .unwrap_or(false)
+                {
+                    try_delete_desktop_lnk(&p);
+                }
+            }
+        }
+    }
+    // Also check recorded shortcut paths directly (still strictly ownership-verified!).
+    for rec in recorded_paths {
+        if rec.exists() {
+            try_delete_desktop_lnk(&rec);
+        }
+    }
+
+    // 2. Remove stale DeskFolder temp files (`folders.*.tmp`) inside config dir.
+    if let Ok(entries) = std::fs::read_dir(config_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if name.starts_with("folders.")
+                        && name.ends_with(".tmp")
+                        && std::fs::remove_file(&p).is_ok()
+                    {
+                        report.removed_temp_files += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Detect and attempt supported Windows Shell unpinning for owned taskbar pins.
+    if let Some(tb_dir) = user_pinned_taskbar_dir() {
+        if let Ok(entries) = std::fs::read_dir(&tb_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if is_owned_folder_shortcut_file(&p, &known_ids) {
+                    if try_unpin_shortcut_via_shell(&p) {
+                        report.unpinned_taskbar_shortcuts += 1;
+                    } else if p.exists() {
+                        report.remaining_taskbar_pinned += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    report
 }
 
 /// Check if the shortcut for a folder currently exists on the Desktop.

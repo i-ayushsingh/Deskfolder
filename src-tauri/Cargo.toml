@@ -1,6 +1,6 @@
 [package]
 name = "deskfolder"
-version = "0.2.1"
+version = "0.3.0"
 description = "Mobile-style app folders for the Windows desktop"
 authors = ["Ayush Singh <https://github.com/i-ayushsingh>"]
 homepage = "https://github.com/i-ayushsingh/Deskfolder"
@@ -13,6 +13,13 @@ rust-version = "1.77.2"
 [lib]
 name = "deskfolder_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+default = []
+# Compile-time isolated QA harness ONLY (never enabled in production releases).
+# Enables DESKFOLDER_QA_CONFIG_DIR / DESKFOLDER_QA_DESKTOP_DIR redirection
+# and disables writes to the real Windows Run autostart registry key.
+qa-isolation = []
 
 [build-dependencies]
 tauri-build = { version = "2.6.3", features = [] }
@@ -46,15 +53,17 @@ windows = { version = "0.58.0", features = [
   "Win32_Graphics_Gdi",
   "Win32_System_LibraryLoader",
   "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
   "Win32_System_Registry",
   "Win32_System_Variant",
   "Win32_UI_Accessibility",
   "Win32_UI_Shell",
+  "Win32_UI_Shell_PropertiesSystem",
   "Win32_Storage_FileSystem",
 ] }
 
 [profile.release]
 opt-level = 2
-codegen-units = 16
-lto = false
+codegen-units = 1
+lto = "thin"
 strip = true

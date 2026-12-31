@@ -14,7 +14,15 @@ pnpm-debug.log*
 
 # Tauri / Rust
 src-tauri/target
+src-tauri/target-qa
 src-tauri/gen
+
+# Release & local output artifacts
+out/
+SHA256SUMS.txt
+*.diag.log
+*.diag.log.old
+*.corrupt.*
 
 # OS & Executables
 Thumbs.db

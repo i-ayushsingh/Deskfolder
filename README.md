@@ -1,177 +1,107 @@
 <div align="center">
+  <img src="./assets/branding/logo.png" alt="DeskFolder logo" width="96" height="96" />
+  <h1>DeskFolder</h1>
+  <p><strong>A cleaner desktop. Your apps, organized.</strong></p>
+  <p>Mobile-style floating app folders for the Windows desktop and taskbar.</p>
 
-<img src="./logo.png" alt="DeskFolder Logo" width="104" height="104" style="border-radius: 22px; box-shadow: 0 10px 30px rgba(0,0,0,0.4);" />
+  <p>
+    <a href="https://github.com/i-ayushsingh/Deskfolder/releases">Download</a> ·
+    <a href="./docs/user/USER_GUIDE.md">User Guide</a> ·
+    <a href="./docs/user/FAQ.md">FAQ</a> ·
+    <a href="./CHANGELOG.md">Changelog</a> ·
+    <a href="./docs/development/DEVELOPMENT.md">Development</a>
+  </p>
 
-# DeskFolder
-
-**Mobile-style floating app folders for the Windows desktop.**
-
-[![Release](https://img.shields.io/github/v/release/i-ayushsingh/Deskfolder?include_prereleases&style=flat-square&color=38bdf8)](https://github.com/i-ayushsingh/Deskfolder/releases)
-[![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg?style=flat-square)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2011-blue?style=flat-square&logo=windows)](https://github.com/i-ayushsingh/Deskfolder)
-[![Tauri v2](https://img.shields.io/badge/Tauri-v2-orange?style=flat-square&logo=tauri)](https://tauri.app/)
-[![Rust](https://img.shields.io/badge/Rust-1.77%2B-brown?style=flat-square&logo=rust)](https://www.rust-lang.org/)
-[![React](https://img.shields.io/badge/React-18-cyan?style=flat-square&logo=react)](https://react.dev/)
-
-[Screenshots](#-screenshots) • [Features](#-features) • [Quick Start](#-quick-start) • [App Addition Methods](#-4-ways-to-add-apps) • [Architecture](#-architecture--tech-stack) • [Building](#-building-from-source) • [Contributing](#-contributing)
-
+  <p>
+    <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2011%20x64-0067c0?style=flat-square" />
+    <img alt="Version" src="https://img.shields.io/badge/version-0.3.0-2d2d2d?style=flat-square" />
+    <img alt="License" src="https://img.shields.io/badge/license-MIT-green?style=flat-square" />
+  </p>
 </div>
 
 ---
 
-Windows desktop folders are clunky — double-clicking one rips open a full-screen File Explorer window that clutters your workspace and disrupts your focus.
+DeskFolder groups related Windows applications into clean, customizable floating folders that live directly on your desktop — and can be pinned to your taskbar. Built with Rust, Tauri v2, React, and native Win32 APIs, it runs quietly in the background without creating unnecessary browser windows when idle.
 
-- **DeskFolder** brings the fluid, mobile-style **"App Folder"** experience (inspired by iOS home screen groups and Android app drawers) natively to Windows: a sleek, floating acrylic-style popover rendered in a single reusable overlay window right below your desktop icon with **instant single-click app launching**.
+<p align="center">
+  <img src="./assets/screenshots/desktop-folder.png" alt="A DeskFolder desktop shortcut with its floating folder open beneath it, showing six application icons" width="70%" />
+</p>
 
----
+## Features
 
-## 📸 Screenshots
+- **Desktop floating folders** — Open grouped apps from a single desktop shortcut icon with live 2×2 or 3×3 icon previews.
+- **Native taskbar folder integration** — Pin any DeskFolder desktop shortcut to the Windows taskbar. Clicking a pinned folder opens a compact flyout directly above its taskbar button, centered and clamped to the active monitor (including multi-monitor, mixed DPI, and auto-hide taskbars).
+- **Compact taskbar density** — Taskbar-opened folders automatically use a tighter layout (`32 px` icons, compact tiles and spacing) while desktop folders keep their full size. Both share the same folder configuration.
+- **Per-folder customization** — Choose icon preview grid (`2×2` or `3×3`), columns (`3–6`), surface style (`Default`, `Acrylic`, `Solid`, or `Minimal`), sort order (Manual, A–Z, or Recent), header visibility, and application labels.
+- **Easy app management** — Add installed apps from the picker, drag and drop `.exe`/`.lnk`/`.url` files, paste paths, or reorder apps and folders via drag and drop.
+- **Quiet background runtime** — Runs as a single executable. Both the management window and floating overlay are created lazily when needed, and idle overlays are released after 45 seconds.
+- **Clear tray controls** — Choose **Close tray (keep folders active)** to hide the tray icon while keeping desktop and taskbar folders working, or **Quit DeskFolder completely** to exit everything.
+- **Safe local storage** — Configuration stays on your machine in `folders.json` (no account, no cloud, no telemetry) with atomic replacement and bounded corruption recovery backups.
 
-| Desktop Popover | Group Editor | Dashboard |
-| :---: | :---: | :---: |
-| ![Desktop Popover](./docs/screenshots/desktop-popover.jpg) | ![Group Editor](./docs/screenshots/group-editor.png) | ![Dashboard](./docs/screenshots/dashboard.png) |
+## Screenshots
 
----
+**Taskbar folder** — a pinned DeskFolder opens as a compact flyout above its taskbar icon:
 
-## ✨ Features
+<p align="center">
+  <img src="./assets/screenshots/taskbar-folder.png" alt="A compact DeskFolder flyout opened above a pinned folder on the Windows taskbar" width="60%" />
+</p>
 
-- 📱 **Mobile-Style Desktop Popovers**: Click any group icon on your desktop to open a lightweight floating popover right at your cursor position (reusing a single overlay WebView window across all groups).
-- ⚡ **Instant Single-Click Launch & Hook Controls**: Single-click launching scoped strictly to the real Windows desktop (`Progman`/`WorkerW` → `SHELLDLL_DefView` → `SysListView32`), matching each group's actual shortcut filename stem. Hold **Shift** to bypass interception on either left-click or right-click, and toggle **Pause desktop hook** anytime from the system tray.
-- 🚀 **Opt-In Start with Windows**: Disabled by default. Enable **Start with Windows** in Settings to launch quietly in the system tray (`--background`) after sign-in so desktop shortcuts stay active.
-- 🎨 **Windows 11 Native Fluent Dark Theme**: Acrylic-style (CSS) blur, native drop shadows, and clean rounded geometry.
-- 🔍 **In-Popover Live Search**: Real-time search in large folder popovers ($\ge 5$ apps) for immediate keyboard navigation.
-- 🖼️ **High-Res Win32 Icon Extractor**: Automatic 32-bit icon extraction for `.exe` and `.lnk` files with crisp high-DPI scaling.
-- 🔄 **Smart Sorting Modes**:
-  - **Manual (Custom)**: Reorder apps freely via drag-and-drop.
-  - **Recently Launched (MRU)**: Dynamically sorts your most recently and frequently used apps to the top.
-  - **Alphabetical (A to Z)**: Clean alphabetical sorting.
-- ⚙️ **Deep Group Customization**:
-  - **Desktop Preview Grids**: Choose between **2x2 Grid (4 apps preview)** and **3x3 Grid (9 apps preview)**.
-  - **Dynamic Layouts**: Configure 3, 4, 5, or 6 column grid widths.
-  - **Labels & Headers**: Toggle group title headers and app text labels to fit minimal or detailed setups.
-- 🗂️ **Dashboard Power Tools**:
-  - **Drag-to-Reorder Group Cards**: Smooth `@dnd-kit` drag-and-drop card reordering with persistent disk synchronization.
-  - **Reveal in Explorer**: Right-click any app tile to reveal the target binary directly in Windows File Explorer.
-  - **1-Click Shortcut Repair**: Live health validation of targets and desktop shortcuts with one-click automatic repair.
-  - **JSON Backup Export & Import**: Backup your entire configuration to JSON and restore in one click.
-  - **Windows 11 Toast Notifications**: Clean bottom-right toast notifications for feedback.
-- 🛡️ **Robust Persistence & Safety**:
-  - Name-keyed shortcuts with collision suffixes covering both the user Desktop and Public Desktop, plus desktop-contained ownership checks before deletion.
-  - Self-reference guards inspect shortcut target executable and `--open-folder` arguments instead of folder names (so a real `Chrome.lnk` can be added to a group named `"Chrome"`).
-  - Atomic Windows file replacement (`MoveFileExW`) preserves the existing config file on failure, keeps `.bak` recovery, and preserves timestamped `.corrupt.*` copies with a Dashboard warning banner if both config and backup are unreadable.
-  - Icon cache pruning protects active group `.ico` files; startup no longer wipes cached icons and regenerates any missing group `.ico` files.
-  - Tauri `assetProtocol` scope is restricted to `$APPDATA/icons/**`.
-  - Global Error Boundary protects against UI exceptions with user-friendly recovery.
+**Management window** — create folders and customize them (dark and light themes):
 
----
+<p align="center">
+  <img src="./assets/screenshots/management-window.png" alt="DeskFolder management window in dark mode listing four folders" width="49%" />
+  <img src="./assets/screenshots/management-light.png" alt="DeskFolder management window in light mode listing four folders" width="49%" />
+</p>
 
-## 📥 4 Ways to Add Apps
+<p align="center">
+  <img src="./assets/screenshots/appearance-customization.png" alt="DeskFolder Appearance tab with a live preview of the desktop icon and floating folder" width="60%" />
+</p>
 
-DeskFolder provides four intuitive methods to populate your folders:
+<sub>Management-window screenshots use sample folders rendered from the production UI build.</sub>
 
-| Method | Description |
-|---|---|
-| 🔍 **Installed Apps Scanner** | Automatically scans your Windows Start Menu (%ProgramData% and %APPDATA%) and caches all apps with real icons. Includes a search-as-you-type picker and a 1-click **Rescan** button. |
-| 🗂️ **Drag & Drop from Explorer** | Drag `.exe` or `.lnk` shortcuts directly from Windows File Explorer onto the Add Dialog, Group Card, or Popover for instant addition. |
-| 📋 **Paste from Clipboard** | Copy any executable path and click **Paste Path** or hit `Ctrl+V` — DeskFolder automatically derives the application name and extracts its high-res icon. |
-| 🔁 **Copy from Another Folder** | Duplicate existing apps across different folders with a single click without searching or browsing again. |
+## Getting Started
 
----
+1. Download the latest NSIS installer (`DeskFolder_*_x64-setup.exe`) from the [Releases page](https://github.com/i-ayushsingh/Deskfolder/releases).
+2. Run the installer. Because installers are currently **unsigned**, Windows SmartScreen may show an unrecognized-app prompt (**More info** → **Run anyway**).
+3. Launch DeskFolder. On first launch, the management window opens so you can create your first folder. On subsequent launches, DeskFolder starts quietly in the system tray.
+4. Click **New folder**, add your applications, and adjust appearance options. A shortcut icon appears on your desktop — click it to open your floating folder, or pin it to your taskbar.
 
-## 🏗️ Architecture & Tech Stack
+See the [User Guide](./docs/user/USER_GUIDE.md) for detailed instructions and the [FAQ & Troubleshooting](./docs/user/FAQ.md) page for common questions.
 
-```mermaid
-graph TD
-    A[Desktop Shortcut / User Interaction] -->|Single-Click Hook / Interceptor| B[DeskFolder Rust Core]
-    B -->|Win32 Cursor & Work Area Clamping| C[Tauri Overlay Window]
-    B -->|State Sync & Persistence| D[folders.json + Backup]
-    B -->|Win32 SHGetFileInfoW| E[Icon Cache / PNG Extraction]
-    B -->|ShellExecuteW / Detached Process| F[Target Application Launch]
-    C -->|Fluent React UI + Framer Motion| G[Floating Popover UI]
-    B -->|Settings & Management| H[Dashboard Window]
-```
+### Verify Your Download
 
-| Layer | Technology | Purpose |
-|---|---|---|
-| **App Framework** | [Tauri v2](https://tauri.app/) | Ultra-lightweight Rust backend with web frontend host |
-| **Frontend UI** | [React 18](https://react.dev/) + [TypeScript](https://www.typescriptlang.org/) | Type-safe modular components |
-| **Styling** | [Tailwind CSS 3](https://tailwindcss.com/) | Windows 11 Fluent Dark design system tokens |
-| **Animations** | [Framer Motion](https://www.framer.com/motion/) | Smooth spring physics & fluid transitions |
-| **Drag & Drop** | [@dnd-kit](https://dndkit.com/) | Reordering apps and dashboard group cards |
-| **System Integrations** | Win32 API (`windows-rs`) | Multi-monitor DPI clamping, single-click hook, icon extraction, detached process execution |
-| **Shortcut Engine** | `lnks` + Win32 Shell COM | Name-keyed `.lnk` creation with collision suffixes, target/argument verification, and safe deletion |
-| **Packaging** | NSIS + WiX MSI | Branded Windows setup installer & uninstaller |
-
----
-
-## 🚀 Quick Start
-
-### Download Pre-built Installer
-Download the latest **NSIS Setup Installer (`.exe`)** or **MSI Package** from [GitHub Releases](https://github.com/i-ayushsingh/Deskfolder/releases).
-
-1. Run `DeskFolder_0.2.1_x64-setup.exe` to install.
-2. Launch **DeskFolder** from your Start Menu or Desktop.
-3. Click **"+" (Add New Group)** to create your first desktop folder.
-4. Add your favorite apps via Start Menu search, drag-and-drop, or clipboard paste.
-5. Click your new desktop folder icon anytime to open the floating popover!
-
----
-
-## 🔨 Building from Source
-
-### Prerequisites
-1. **Rust** (stable 1.77.2+): [rustup.rs](https://rustup.rs/)
-2. **Node.js** (20+ LTS): [nodejs.org](https://nodejs.org/)
-3. **Microsoft C++ Build Tools** (Visual Studio Installer with "Desktop development with C++")
-4. **WebView2 Runtime** (Preinstalled on Windows 11)
-
-> **Requires Windows 11 build 22000+** (21H2 or later).
-> Installers are **unsigned** — expect a Windows SmartScreen prompt ("More info" → "Run anyway"); verify downloads against `SHA256SUMS.txt` on the release page.
-> Microsoft Store / UWP apps are not yet enumerated (Win32 apps only).
-
-### Steps
+Compare the SHA-256 hash of the downloaded installer against `SHA256SUMS.txt` published with the release:
 
 ```powershell
-# 1. Clone the repository
-git clone https://github.com/i-ayushsingh/Deskfolder.git
-cd Deskfolder
-
-# 2. Install dependencies
-npm install
-
-# 3. Run backend tests (28 unit tests)
-cd src-tauri
-cargo test
-cd ..
-
-# 4. Start in development mode (with hot-reloading)
-npm run tauri:dev
-
-# 5. Build production release and NSIS/MSI installers
-npm run tauri:build
+Get-FileHash DeskFolder_0.3.0_x64-setup.exe -Algorithm SHA256
 ```
 
-Installer packages are generated under `src-tauri/target/release/bundle/`:
-- `nsis/DeskFolder_0.2.1_x64-setup.exe` — Branded NSIS installer with uninstaller
-- `msi/DeskFolder_0.2.1_x64_en-US.msi` — Windows MSI installer
+## Requirements & Compatibility
 
----
+- **Primary target**: Windows 11 x64 (build 22000 or later)
+- **Best-effort**: Windows 10 x64 with Microsoft Edge WebView2 Runtime `>= 110.0.1531.0`
+- **Not supported**: Windows ARM64, macOS, Linux
+- **Updates**: No built-in auto-updater; check the [Releases page](https://github.com/i-ayushsingh/Deskfolder/releases) for new versions.
 
-## 🤝 Contributing
+## Privacy
 
-Contributions, bug reports, and feature suggestions are welcome!
-- Check out open issues on our [Issues page](https://github.com/i-ayushsingh/Deskfolder/issues).
-- Read the [Contributing Guide](CONTRIBUTING.md) to set up your development environment.
-- Review our [Security Policy](SECURITY.md) for vulnerability disclosures.
+DeskFolder operates locally on your Windows PC:
 
----
+- No accounts, cloud sync, analytics, or telemetry.
+- Folder configurations and cached icons are stored locally in your user profile (`folders.json` and local icon cache).
+- Optional rotating diagnostics (`deskfolder.diag.log`, capped at 64 KB) stay strictly on disk.
 
-## 📄 License
+See [SECURITY.md](./SECURITY.md) for security and vulnerability reporting details.
 
-This project is licensed under the [MIT License](LICENSE).
+## Documentation
 
----
+- [User Guide](./docs/user/USER_GUIDE.md) — Installation, folders, taskbar pinning, customization, tray controls, and uninstall.
+- [FAQ & Troubleshooting](./docs/user/FAQ.md) — Common questions and Windows integration tips.
+- [Development Guide](./docs/development/DEVELOPMENT.md) — Architecture, toolchains, building, testing, and release process.
+- [Design System](./docs/design/DESIGN_SYSTEM.md) — Visual language, colors, typography, and component tokens.
+- [Changelog](./CHANGELOG.md) — Version history.
+- [Contributing](./CONTRIBUTING.md) — How to report issues and submit pull requests.
 
-<div align="center">
-  Crafted with ❤️ by <a href="https://github.com/i-ayushsingh">Ayush Singh</a>
-</div>
+## License
+
+DeskFolder is released under the [MIT License](./LICENSE).

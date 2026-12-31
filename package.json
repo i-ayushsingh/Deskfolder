@@ -1,6 +1,6 @@
 {
   "name": "deskfolder",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "type": "module",
   "description": "Mobile-style floating app folders for the Windows desktop, built with Tauri v2, React, TypeScript, and Rust.",
   "author": "Ayush Singh <https://github.com/i-ayushsingh>",
@@ -40,8 +40,6 @@
     "@dnd-kit/utilities": "^3.2.2",
     "@tauri-apps/api": "^2.1.1",
     "@tauri-apps/plugin-dialog": "^2.0.1",
-    "@tauri-apps/plugin-os": "^2.0.0",
-    "@tauri-apps/plugin-shell": "^2.0.1",
     "clsx": "^2.1.1",
     "framer-motion": "^11.11.0",
     "lucide-react": "^0.453.0",

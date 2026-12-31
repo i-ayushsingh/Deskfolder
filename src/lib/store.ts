@@ -1,45 +1,56 @@
 // ============================================================
 // DeskFolder — Reactive State Store (Zustand Cache)
 // ============================================================
-//
-// Fast client-side cache and action dispatcher. The authoritative source
-// of truth is the Rust backend. Every mutation requests a backend change,
-// and the store updates in response to `state-updated` events from Rust.
 
 import { create } from "zustand";
-import type { AppEntry, AppEntryPatch, Folder, FoldersConfig } from "./types";
+import type {
+  AppEntry,
+  AppEntryPatch,
+  Folder,
+  FoldersConfig,
+  InstalledAppEntry,
+} from "./types";
 import {
   loadState,
   createFolder,
   renameFolder,
   saveFolder,
   deleteFolder,
+  reorderFolders,
   addApp,
   updateApp,
   removeApp,
   reorderApps,
   repairShortcut,
+  refreshHealth,
   openFolder,
+  getInstalledApps,
+  importConfig,
   onStateUpdated,
+  createUuid,
 } from "./tauri";
 
 interface FolderState {
   folders: Record<string, Folder>;
   folderOrder: string[] | null;
+  isHydrated: boolean;
+  isHydrating: boolean;
+  loadError: string | null;
   activeOverlayFolder: Folder | null;
   desktopContextMenuFolder: Folder | null;
-  installedAppsCache: import("./types").InstalledAppEntry[] | null;
+  installedAppsCache: InstalledAppEntry[] | null;
 
   // Lifecycle
   hydrate: () => Promise<void>;
   setActiveOverlayFolder: (folder: Folder | null) => void;
   setDesktopContextMenuFolder: (folder: Folder | null) => void;
-  fetchInstalledApps: (forceRefresh?: boolean) => Promise<import("./types").InstalledAppEntry[]>;
+  fetchInstalledApps: (forceRefresh?: boolean) => Promise<InstalledAppEntry[]>;
 
   // Folder Actions
   createFolder: (name: string) => Promise<Folder>;
   renameFolder: (id: string, name: string) => Promise<Folder>;
   saveFolder: (folder: Folder) => Promise<Folder>;
+  duplicateFolder: (id: string) => Promise<Folder>;
   deleteFolder: (id: string) => Promise<void>;
   reorderFolders: (orderedIds: string[]) => Promise<void>;
 
@@ -74,6 +85,9 @@ let listenerInitialized = false;
 export const useFolderStore = create<FolderState>((set, get) => ({
   folders: {},
   folderOrder: null,
+  isHydrated: false,
+  isHydrating: false,
+  loadError: null,
   activeOverlayFolder: null,
   desktopContextMenuFolder: null,
   installedAppsCache: null,
@@ -93,21 +107,33 @@ export const useFolderStore = create<FolderState>((set, get) => ({
         return current;
       }
     }
-    const { getInstalledApps } = await import("./tauri");
     const apps = await getInstalledApps(forceRefresh);
     set({ installedAppsCache: apps });
     return apps;
   },
 
   async hydrate() {
+    if (!get().isHydrated) {
+      set({ isHydrating: true });
+    }
     try {
       const config = await loadState();
       set({
         folders: config.folders ?? {},
         folderOrder: config.folderOrder ?? null,
+        isHydrated: true,
+        isHydrating: false,
+        loadError: null,
       });
     } catch (err) {
+      const message =
+        err instanceof Error ? err.message : String(err || "Failed to read configuration");
       console.error("Failed to load initial state:", err);
+      set({
+        isHydrated: true,
+        isHydrating: false,
+        loadError: message,
+      });
     }
 
     if (!listenerInitialized) {
@@ -123,6 +149,7 @@ export const useFolderStore = create<FolderState>((set, get) => ({
             folders: updatedFolders,
             folderOrder: newConfig.folderOrder ?? null,
             activeOverlayFolder: updatedActive,
+            loadError: null,
           };
         });
       }).catch((err) => {
@@ -149,11 +176,51 @@ export const useFolderStore = create<FolderState>((set, get) => ({
   },
 
   async saveFolder(folder: Folder) {
+    const isNew = !get().folders[folder.id];
     const updated = await saveFolder(folder);
     set((s) => ({
       folders: { ...s.folders, [updated.id]: updated },
+      folderOrder:
+        isNew && s.folderOrder && !s.folderOrder.includes(updated.id)
+          ? [...s.folderOrder, updated.id]
+          : s.folderOrder,
     }));
     return updated;
+  },
+
+  async duplicateFolder(id: string) {
+    const source = get().folders[id];
+    if (!source) {
+      throw new Error("Source folder not found");
+    }
+    const existingNames = new Set(
+      Object.values(get().folders).map((f) => f.name.toLowerCase())
+    );
+    let candidateName = `${source.name} Copy`;
+    let suffix = 2;
+    while (existingNames.has(candidateName.toLowerCase()) && suffix < 100) {
+      candidateName = `${source.name} Copy ${suffix}`;
+      suffix += 1;
+    }
+
+    const duplicated: Folder = {
+      id: createUuid(),
+      name: candidateName.slice(0, 60),
+      apps: source.apps.map((a) => ({
+        ...a,
+        id: createUuid(),
+      })),
+      createdAt: new Date().toISOString(),
+      iconType: source.iconType ?? "grid",
+      gridPreview: source.gridPreview ?? "2x2",
+      columns: source.columns ?? 4,
+      layout: source.layout ?? "Default",
+      showHeader: source.showHeader ?? true,
+      showLabels: source.showLabels ?? true,
+      sortBy: source.sortBy ?? "custom",
+    };
+
+    return get().saveFolder(duplicated);
   },
 
   async deleteFolder(id: string) {
@@ -161,13 +228,14 @@ export const useFolderStore = create<FolderState>((set, get) => ({
     set((s) => {
       const next = { ...s.folders };
       delete next[id];
-      const nextOrder = s.folderOrder ? s.folderOrder.filter((fId) => fId !== id) : null;
+      const nextOrder = s.folderOrder
+        ? s.folderOrder.filter((fId) => fId !== id)
+        : null;
       return { folders: next, folderOrder: nextOrder };
     });
   },
 
   async reorderFolders(orderedIds: string[]) {
-    const { reorderFolders } = await import("./tauri");
     await reorderFolders(orderedIds);
     set({ folderOrder: orderedIds });
   },
@@ -241,13 +309,25 @@ export const useFolderStore = create<FolderState>((set, get) => ({
   },
 
   async repairShortcut(folderId) {
-    return repairShortcut(folderId);
+    const path = await repairShortcut(folderId);
+    set((s) => {
+      const folder = s.folders[folderId];
+      if (!folder) return s;
+      return {
+        folders: {
+          ...s.folders,
+          [folderId]: {
+            ...folder,
+            shortcutPath: path,
+            shortcutStatus: "ok",
+          },
+        },
+      };
+    });
+    return path;
   },
 
   async refreshHealth() {
-    const { refreshHealth } = await import("./tauri");
-    // Rust broadcasts `state-updated` when flags change; the existing
-    // listener syncs the store. No local set needed.
     await refreshHealth();
   },
 
@@ -256,7 +336,6 @@ export const useFolderStore = create<FolderState>((set, get) => ({
   },
 
   async importConfig(sourcePath: string) {
-    const { importConfig } = await import("./tauri");
     await importConfig(sourcePath);
     await get().hydrate();
   },

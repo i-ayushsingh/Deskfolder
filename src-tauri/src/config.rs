@@ -13,8 +13,18 @@ use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager};
 use uuid::Uuid;
 
-/// Return the directory for application data (%APPDATA%\com.deskfolder.app or %APPDATA%\DeskFolder).
+/// Return the directory for application data (%APPDATA%\com.deskfolder.desktop).
+/// Under `--features qa-isolation`, respects `DESKFOLDER_QA_CONFIG_DIR`.
 pub fn app_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    #[cfg(feature = "qa-isolation")]
+    if let Ok(custom) = std::env::var("DESKFOLDER_QA_CONFIG_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            let dir = PathBuf::from(trimmed);
+            fs::create_dir_all(&dir).map_err(|e| format!("QA mkdir failed: {}", e))?;
+            return Ok(dir);
+        }
+    }
     let dir = app
         .path()
         .app_data_dir()
@@ -36,10 +46,12 @@ pub fn backup_config_path(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 /// Preserve corrupt config/backup files by copying them to timestamped `.corrupt.*`
-/// paths (never overwriting existing archives). Returns paths of preserved copies.
+/// paths (never overwriting existing archives) and bounding total retained archives
+/// to `MAX_CORRUPT_BACKUPS`. Returns paths of preserved copies.
 pub fn preserve_corrupt_files(path: &Path, backup_path: &Path) -> Vec<PathBuf> {
     let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
     let mut preserved = Vec::new();
+    let mut pruned_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     for src in [path, backup_path] {
         if !src.exists() {
             continue;
@@ -59,9 +71,81 @@ pub fn preserve_corrupt_files(path: &Path, backup_path: &Path) -> Vec<PathBuf> {
         }
         if fs::copy(src, &dest).is_ok() {
             preserved.push(dest);
+            pruned_dirs.insert(parent.to_path_buf());
         }
     }
+    for dir in pruned_dirs {
+        prune_corrupt_backups(&dir, MAX_CORRUPT_BACKUPS);
+    }
     preserved
+}
+
+/// Keep at most `max_keep` `.corrupt.*` archive files in `dir` (newest retained).
+pub fn prune_corrupt_backups(dir: &Path, max_keep: usize) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut archives: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.contains(".corrupt.") {
+            let mt = fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            archives.push((mt, p));
+        }
+    }
+    if archives.len() <= max_keep {
+        return;
+    }
+    archives.sort_by_key(|a| a.0); // oldest first
+    let remove_count = archives.len() - max_keep;
+    for (_, p) in archives.into_iter().take(remove_count) {
+        let _ = fs::remove_file(p);
+    }
+}
+
+/// Minimal local diagnostic logger (bounded at 64 KB, no network/telemetry,
+/// never logs launch arguments, environment variables, or full config contents).
+pub const MAX_DIAG_LOG_BYTES: u64 = 64 * 1024;
+
+pub fn append_diag_log(dir: &Path, event: &str, detail: &str) {
+    let log_path = dir.join("deskfolder.diag.log");
+    let ts = chrono::Utc::now().to_rfc3339();
+    // Sanitize newlines / control chars and bound message length.
+    let clean_detail: String = detail
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(240)
+        .collect();
+    let line = format!("[{}] {}: {}\n", ts, event, clean_detail);
+
+    if let Ok(meta) = fs::metadata(&log_path) {
+        if meta.len() >= MAX_DIAG_LOG_BYTES {
+            let old_path = dir.join("deskfolder.diag.log.old");
+            let _ = fs::rename(&log_path, &old_path);
+        }
+    }
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+/// Convenience helper logging to the active app data directory.
+pub fn log_diag(app: &AppHandle, event: &str, detail: &str) {
+    if let Ok(dir) = app_data_dir(app) {
+        append_diag_log(&dir, event, detail);
+    }
 }
 
 /// Core testable loader returning `(config, optional_user_warning)`.
@@ -146,11 +230,22 @@ pub fn load_with_notice_in_paths(path: &Path, backup_path: &Path) -> (FoldersCon
 }
 
 /// Load configuration with automatic recovery from backup, preserving corrupt
-/// files and returning an optional warning message for the UI.
-pub fn load_with_notice(app: &AppHandle) -> Result<(FoldersConfig, Option<String>), String> {
+/// files and returning `(config, optional_warning, config_file_existed)`.
+pub fn load_with_notice_and_existence(
+    app: &AppHandle,
+) -> Result<(FoldersConfig, Option<String>, bool), String> {
     let path = config_path(app)?;
     let backup_path = backup_config_path(app)?;
-    Ok(load_with_notice_in_paths(&path, &backup_path))
+    let existed = path.exists() || backup_path.exists();
+    let (cfg, warning) = load_with_notice_in_paths(&path, &backup_path);
+    Ok((cfg, warning, existed))
+}
+
+/// Load configuration with automatic recovery from backup, preserving corrupt
+/// files and returning an optional warning message for the UI.
+pub fn load_with_notice(app: &AppHandle) -> Result<(FoldersConfig, Option<String>), String> {
+    let (cfg, warning, _existed) = load_with_notice_and_existence(app)?;
+    Ok((cfg, warning))
 }
 
 /// Load configuration with automatic recovery from backup and schema migration.
@@ -173,9 +268,16 @@ pub fn load_and_migrate_file(path: &Path) -> Result<FoldersConfig, String> {
 
     // First try raw deserialization
     if let Ok(mut cfg) = serde_json::from_str::<FoldersConfig>(&raw) {
-        if cfg.version < 2 {
+        if cfg.version > CURRENT_SCHEMA_VERSION {
+            return Err(format!(
+                "Unsupported configuration schema version {} (this build supports up to {}).",
+                cfg.version, CURRENT_SCHEMA_VERSION
+            ));
+        }
+        if cfg.version < CURRENT_SCHEMA_VERSION {
             cfg = migrate_v1_to_v2(cfg);
         }
+        sanitize_config(&mut cfg);
         check_config_caps(&cfg)?;
         return Ok(cfg);
     }
@@ -185,6 +287,12 @@ pub fn load_and_migrate_file(path: &Path) -> Result<FoldersConfig, String> {
         .map_err(|e| format!("JSON parse failed for {:?}: {}", path, e))?;
 
     let version = val.get("version").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+    if version > CURRENT_SCHEMA_VERSION {
+        return Err(format!(
+            "Unsupported configuration schema version {} (this build supports up to {}).",
+            version, CURRENT_SCHEMA_VERSION
+        ));
+    }
     let folders_val = val.get("folders").cloned().unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
 
     let mut folders = std::collections::HashMap::new();
@@ -246,13 +354,94 @@ pub fn load_and_migrate_file(path: &Path) -> Result<FoldersConfig, String> {
         version,
         folders,
         folder_order: None,
+        onboarding_completed: None,
+        autostart_configured: None,
+        autostart_enabled: None,
     };
-    if cfg.version < 2 {
+    if cfg.version < CURRENT_SCHEMA_VERSION {
         cfg = migrate_v1_to_v2(cfg);
     }
+    sanitize_config(&mut cfg);
     eprintln!("[DeskFolder] salvage path: dropped {} folders, {} apps", dropped_folders, dropped_apps);
     check_config_caps(&cfg)?;
     Ok(cfg)
+}
+
+/// Normalize and sanitize loaded or imported configuration invariants without
+/// dropping valid user data (keeps existing schema 100% compatible).
+pub fn sanitize_config(cfg: &mut FoldersConfig) {
+    // Drop empty keys and enforce folder.id == map key.
+    cfg.folders.retain(|k, _| !k.trim().is_empty() && !k.contains('\0'));
+    for (key, folder) in cfg.folders.iter_mut() {
+        if folder.id != *key {
+            folder.id = key.clone();
+        }
+        folder.name = folder.name.replace('\0', "").trim().chars().take(120).collect();
+        if folder.name.is_empty() {
+            folder.name = "Folder".to_string();
+        }
+        if let Some(cols) = folder.columns {
+            folder.columns = Some(cols.clamp(3, 6));
+        }
+        if let Some(ref layout) = folder.layout {
+            let norm = match layout.trim().to_ascii_lowercase().as_str() {
+                "acrylic" => "Acrylic",
+                "solid" => "Solid",
+                "minimal" => "Minimal",
+                _ => "Default",
+            };
+            folder.layout = Some(norm.to_string());
+        }
+        if let Some(ref sort_by) = folder.sort_by {
+            let norm = match sort_by.trim().to_ascii_lowercase().as_str() {
+                "mru" => "mru",
+                "alphabetical" => "alphabetical",
+                _ => "custom",
+            };
+            folder.sort_by = Some(norm.to_string());
+        }
+        if let Some(ref gp) = folder.grid_preview {
+            folder.grid_preview = Some(if gp == "3x3" { "3x3" } else { "2x2" }.to_string());
+        }
+        // Sanitize app entries: strip NUL, cap oversized icon payloads (> 512 KB), dedupe IDs.
+        let mut seen_app_ids = std::collections::HashSet::new();
+        for app in folder.apps.iter_mut() {
+            if app.id.trim().is_empty()
+                || app.id.contains('\0')
+                || !seen_app_ids.insert(app.id.clone())
+            {
+                app.id = Uuid::new_v4().to_string();
+                seen_app_ids.insert(app.id.clone());
+            }
+            app.name = app.name.replace('\0', "").trim().chars().take(120).collect();
+            if app.name.is_empty() {
+                app.name = "App".to_string();
+            }
+            app.path = app.path.replace('\0', "").trim().to_string();
+            if app.icon.len() > MAX_ICON_DATA_URL_BYTES || app.icon.contains('\0') {
+                app.icon = "icon:app".to_string();
+            }
+            if app.icon.trim().is_empty() {
+                app.icon = "icon:app".to_string();
+            }
+            app.arguments = app
+                .arguments
+                .take()
+                .map(|s| s.replace('\0', ""))
+                .filter(|s| !s.trim().is_empty());
+            app.working_dir = app
+                .working_dir
+                .take()
+                .map(|s| s.replace('\0', ""))
+                .filter(|s| !s.trim().is_empty());
+        }
+    }
+
+    // Deduplicate and prune stale IDs from `folder_order`.
+    if let Some(order) = cfg.folder_order.as_mut() {
+        let mut seen = std::collections::HashSet::new();
+        order.retain(|id| cfg.folders.contains_key(id) && seen.insert(id.clone()));
+    }
 }
 
 fn migrate_v1_to_v2(mut cfg: FoldersConfig) -> FoldersConfig {
@@ -307,6 +496,7 @@ pub fn save_atomic(path: &Path, backup_path: &Path, cfg: &FoldersConfig) -> Resu
 }
 
 /// Atomically replace `dest` with `src` without ever deleting `dest` on failure.
+/// Includes a tiny bounded retry for transient Windows sharing/AV locks (`32`, `5`).
 pub(crate) fn replace_file_safe(src: &Path, dest: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
@@ -317,14 +507,30 @@ pub(crate) fn replace_file_safe(src: &Path, dest: &Path) -> std::io::Result<()> 
         };
         let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
         let dest_w: Vec<u16> = dest.as_os_str().encode_wide().chain(Some(0)).collect();
-        unsafe {
-            MoveFileExW(
-                PCWSTR::from_raw(src_w.as_ptr()),
-                PCWSTR::from_raw(dest_w.as_ptr()),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-            .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))
+        let mut last_err = None;
+        for attempt in 0..3u32 {
+            let res = unsafe {
+                MoveFileExW(
+                    PCWSTR::from_raw(src_w.as_ptr()),
+                    PCWSTR::from_raw(dest_w.as_ptr()),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            match res {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    let code = e.code().0 & 0xFFFF;
+                    let io_err = std::io::Error::from_raw_os_error(code);
+                    if (code == 32 || code == 5) && attempt < 2 {
+                        last_err = Some(io_err);
+                        std::thread::sleep(std::time::Duration::from_millis(20 * (attempt as u64 + 1)));
+                        continue;
+                    }
+                    return Err(io_err);
+                }
+            }
         }
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("replace failed")))
     }
     #[cfg(not(windows))]
     {
@@ -332,7 +538,10 @@ pub(crate) fn replace_file_safe(src: &Path, dest: &Path) -> std::io::Result<()> 
     }
 }
 
-/// Import/size caps (defense in depth, mirrored in commands::import_config).
+/// Supported schema version, storage bounds, and validation caps.
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const MAX_CORRUPT_BACKUPS: usize = 5;
+pub const MAX_ICON_DATA_URL_BYTES: usize = 512 * 1024;
 pub const MAX_IMPORT_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_FOLDERS: usize = 100;
 pub const MAX_APPS: usize = 2000;
@@ -356,8 +565,10 @@ pub fn export_config(_app: &AppHandle, destination_path: &str, cfg: &FoldersConf
     Ok(())
 }
 
-/// Import configuration from user-specified source.
-pub fn import_config(app: &AppHandle, source_path: &str) -> Result<FoldersConfig, String> {
+/// Read and validate configuration from user-specified source WITHOUT mutating
+/// the live `folders.json` yet; the caller (`commands::import_config`) persists
+/// only after sanitization, count caps, and validation succeed.
+pub fn import_config(_app: &AppHandle, source_path: &str) -> Result<FoldersConfig, String> {
     let path = Path::new(source_path);
     if !path.exists() {
         return Err("Import file does not exist".to_string());
@@ -369,6 +580,5 @@ pub fn import_config(app: &AppHandle, source_path: &str) -> Result<FoldersConfig
     }
     let cfg = load_and_migrate_file(path)?;
     check_config_caps(&cfg)?;
-    save(app, &cfg)?;
     Ok(cfg)
 }

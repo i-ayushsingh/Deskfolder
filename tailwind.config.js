@@ -4,51 +4,107 @@ export default {
   darkMode: "class",
   theme: {
     extend: {
-      // Fluent Dark palette — Windows 11 Mica/Acrylic inspired.
-      // Backgrounds use deep translucent slate, accents use fluent blue/violet.
       colors: {
+        // Semantic design system tokens (Light / Dark / System / High-Contrast)
+        df: {
+          window: "var(--df-bg-window)",
+          surface: "var(--df-bg-surface)",
+          subtle: "var(--df-bg-subtle)",
+          control: "var(--df-bg-control)",
+          "control-hover": "var(--df-bg-control-hover)",
+          floating: "var(--df-bg-floating)",
+          hover: "var(--df-bg-hover)",
+          pressed: "var(--df-bg-pressed)",
+          selected: "var(--df-bg-selected)",
+          "border-subtle": "var(--df-border-subtle)",
+          "border-strong": "var(--df-border-strong)",
+          primary: "var(--df-text-primary)",
+          secondary: "var(--df-text-secondary)",
+          muted: "var(--df-text-muted)",
+          accent: "var(--df-accent)",
+          "accent-hover": "var(--df-accent-hover)",
+          "accent-pressed": "var(--df-accent-pressed)",
+          "accent-fg": "var(--df-accent-fg)",
+          "accent-subtle": "var(--df-accent-subtle)",
+          warning: "var(--df-warning)",
+          "warning-bg": "var(--df-warning-bg)",
+          "warning-border": "var(--df-warning-border)",
+          danger: "var(--df-danger)",
+          "danger-bg": "var(--df-danger-bg)",
+          "danger-border": "var(--df-danger-border)",
+          success: "var(--df-success)",
+        },
+        // Preserved legacy tokens for Overlay compatibility
         fluent: {
-          // Surface tokens
-          bg: "#1f1f1f",            // App background (Mica base)
-          "bg-alt": "#292929",      // Alt surface (cards)
-          "bg-elevated": "#323232", // Elevated surface (dialogs)
-          stroke: "#404040",        // Hairline borders
+          bg: "#1f1f1f",
+          "bg-alt": "#292929",
+          "bg-elevated": "#323232",
+          stroke: "#404040",
           "stroke-subtle": "#2e2e2e",
-          // Text
           "text-primary": "#ffffff",
           "text-secondary": "#e6e6e6",
           "text-tertiary": "#a0a0a0",
           "text-disabled": "#5f5f5f",
-          // Accent (Fluent System Blue)
           accent: "#60cdff",
           "accent-hover": "#78d6ff",
           "accent-pressed": "#4cc4ff",
           "accent-bg": "rgba(96, 205, 255, 0.12)",
-          // Status
           success: "#6ccb5f",
           warning: "#fce100",
           danger: "#ff99a4",
         },
       },
+      borderColor: {
+        df: {
+          subtle: "var(--df-border-subtle)",
+          strong: "var(--df-border-strong)",
+          accent: "var(--df-accent)",
+          danger: "var(--df-danger)",
+          "danger-border": "var(--df-danger-border)",
+          "warning-border": "var(--df-warning-border)",
+        },
+      },
+      divideColor: {
+        df: {
+          subtle: "var(--df-border-subtle)",
+          strong: "var(--df-border-strong)",
+        },
+      },
       fontFamily: {
-        // Windows 11 uses "Segoe UI Variable" on modern installs; fall back gracefully.
-        fluent: ['"Segoe UI Variable"', '"Segoe UI"', "system-ui", "sans-serif"],
+        fluent: [
+          '"Segoe UI Variable Text"',
+          '"Segoe UI Variable"',
+          '"Segoe UI"',
+          "system-ui",
+          "-apple-system",
+          "sans-serif",
+        ],
+        mono: [
+          '"Cascadia Mono"',
+          '"Cascadia Code"',
+          "Consolas",
+          "ui-monospace",
+          "monospace",
+        ],
       },
       borderRadius: {
-        fluent: "7px",         // Default WinUI3 control radius
-        "fluent-lg": "14px",   // Card radius
-        "fluent-xl": "28px",   // Overlay radius
+        "df-sm": "5px",
+        "df-md": "7px",
+        "df-lg": "8px",
+        fluent: "7px",
+        "fluent-lg": "14px",
+        "fluent-xl": "28px",
       },
       boxShadow: {
+        "df-menu": "var(--df-shadow-menu)",
+        "df-dialog": "var(--df-shadow-dialog)",
         fluent: "0 2px 8px rgba(0, 0, 0, 0.34)",
         "fluent-lg": "0 16px 48px rgba(0, 0, 0, 0.55)",
-        "fluent-overlay": "0 24px 64px rgba(0, 0, 0, 0.65), 0 2px 8px rgba(0, 0, 0, 0.4)",
-      },
-      backdropBlur: {
-        fluent: "30px",
+        "fluent-overlay":
+          "0 24px 64px rgba(0, 0, 0, 0.65), 0 2px 8px rgba(0, 0, 0, 0.4)",
       },
       transitionTimingFunction: {
-        fluent: "cubic-bezier(0.1, 0.9, 0.2, 1)", // WinUI3 "decelerate" easing
+        fluent: "cubic-bezier(0.1, 0.9, 0.2, 1)",
       },
     },
   },
